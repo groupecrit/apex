@@ -137,6 +137,8 @@ If outgoing traffic must go through a proxy:
 
 ## Before going to production
 
+> Groupe CRIT's production instance (https://apex.crit-atlas.com, AWS) is documented in French in [docs/deploiement-aws.md](docs/deploiement-aws.md): architecture, setup, CI/CD and operations. The points below are already handled there.
+
 - Put Apex behind an **HTTPS reverse proxy** that sets `X-Forwarded-For` with the real client address, and never expose the Node port directly: IP-based limits rely on this header.
 - Use strong, unique secrets, and set `NEXTAUTH_URL` to the public URL.
 - Apply migrations with `npx prisma migrate deploy`, never with `migrate dev`.

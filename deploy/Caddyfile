@@ -1,0 +1,41 @@
+# Proxy inverse de l'instance Apex, derriere CloudFront (voir docker-compose.yml).
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	# Journal d'acces : sa date de modification sert a detecter l'inactivite (apex-idle-stop.sh).
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+		format json
+	}
+
+	# Seul CloudFront connait ce secret : toute autre requete est refusee, meme si elle venait
+	# d'une adresse CloudFront (une autre distribution, par exemple).
+	@not_cloudfront not header X-Origin-Verify {$ORIGIN_VERIFY_SECRET}
+	handle @not_cloudfront {
+		respond 403
+	}
+
+	handle {
+		# Adresse reelle du visiteur : CloudFront la fournit dans CloudFront-Viewer-Address
+		# ("ip:port", impossible a falsifier par le visiteur). Apex lit la DERNIERE valeur de
+		# X-Forwarded-For pour ses limites par adresse IP (lib/rate-limit.ts) : on la remplace
+		# donc entierement par cette adresse.
+		@viewer header_regexp viewer CloudFront-Viewer-Address ^(.+):[0-9]+$
+		reverse_proxy @viewer app:3000 {
+			header_up X-Forwarded-For {re.viewer.1}
+			header_up X-Forwarded-Proto https
+			header_up -X-Origin-Verify
+		}
+		reverse_proxy app:3000 {
+			header_up -X-Forwarded-For
+			header_up X-Forwarded-Proto https
+			header_up -X-Origin-Verify
+		}
+	}
+}

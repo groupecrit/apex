@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Apex démarre…</title>
+<!--
+  Servie par CloudFront a la place d'une erreur 502/503/504, c'est-a-dire quand l'instance Apex
+  est arretee (inactivite) ou en train de demarrer. Demarre l'instance via /_apex/wake, puis
+  recharge la page des que /api/health repond. Voir infra/wake.tf.
+-->
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0b0d12; color: #e6e8ee;
+  }
+  main { max-width: 30rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.5rem; margin: 1.25rem 0 .5rem; }
+  p { color: #9aa3b2; line-height: 1.5; margin: .5rem 0; }
+  .spinner {
+    width: 3rem; height: 3rem; margin: 0 auto; border-radius: 50%;
+    border: 4px solid #2a2f3a; border-top-color: #6d7cff; animation: spin 1s linear infinite;
+  }
+  .bar { height: 6px; background: #2a2f3a; border-radius: 3px; overflow: hidden; margin: 1.5rem 0 .5rem; }
+  .bar > div { height: 100%; width: 0; background: #6d7cff; transition: width 1s linear; }
+  .error .spinner { animation: none; border-top-color: #e5484d; }
+  button {
+    margin-top: 1rem; padding: .6rem 1.2rem; border: 0; border-radius: .5rem;
+    background: #6d7cff; color: #fff; font: inherit; cursor: pointer;
+  }
+  small { color: #6b7385; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+</style>
+</head>
+<body>
+<main id="box">
+  <div class="spinner" aria-hidden="true"></div>
+  <h1 id="title">Apex démarre…</h1>
+  <p id="msg">Apex s'éteint après 30 minutes sans utilisation pour limiter les coûts.
+     Il redémarre, cela prend environ 2 minutes. La page se rechargera toute seule.</p>
+  <div class="bar" role="progressbar" aria-label="Démarrage d'Apex"><div id="progress"></div></div>
+  <small id="detail" aria-live="polite">Demande de démarrage…</small>
+  <div id="actions" hidden><button type="button" onclick="location.reload()">Réessayer</button></div>
+</main>
+<script>
+(function () {
+  var EXPECTED_SECONDS = 150;   // duree habituelle d'un demarrage
+  var TIMEOUT_SECONDS = 420;    // au-dela, on affiche une erreur
+  var started = Date.now();
+  var lastWake = 0;
+
+  function elapsed() { return (Date.now() - started) / 1000; }
+  function setDetail(text) { document.getElementById('detail').textContent = text; }
+
+  function wake() {
+    lastWake = Date.now();
+    return fetch('/_apex/wake', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (d) {
+        if (d && d.state === 'stopping') setDetail("Apex finit de s'arrêter, il va redémarrer…");
+        else if (d && (d.state === 'pending' || d.state === 'running')) setDetail('Démarrage du serveur…');
+        else if (d && d.error) setDetail(d.error);
+      })
+      .catch(function () { setDetail('Démarrage en cours…'); });
+  }
+
+  function check() {
+    var pct = Math.min(95, Math.round(elapsed() / EXPECTED_SECONDS * 100));
+    document.getElementById('progress').style.width = pct + '%';
+
+    fetch('/api/health', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) {
+        if (r.ok) {
+          setDetail('Apex est prêt.');
+          document.getElementById('progress').style.width = '100%';
+          location.reload();
+          return;
+        }
+        next();
+      })
+      .catch(next);
+  }
+
+  function next() {
+    if (elapsed() > TIMEOUT_SECONDS) {
+      document.getElementById('box').className = 'error';
+      document.getElementById('title').textContent = 'Apex ne répond pas';
+      document.getElementById('msg').textContent =
+        "Le serveur n'a pas démarré dans les temps. Réessaie dans quelques minutes ; si le problème continue, préviens l'équipe qui gère Apex.";
+      document.getElementById('actions').hidden = false;
+      setDetail('');
+      return;
+    }
+    // Relance de la demande de demarrage toutes les 20 s (cas d'une instance qui finissait
+    // de s'arreter au premier appel).
+    if (Date.now() - lastWake > 20000) wake();
+    setTimeout(check, 4000);
+  }
+
+  wake().then(function () { setTimeout(check, 4000); });
+})();
+</script>
+</body>
+</html>

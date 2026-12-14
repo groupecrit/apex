@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FromToolingApexPlanRole",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::330328490458:role/apex-tofu-plan" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}

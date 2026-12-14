@@ -1,0 +1,47 @@
+#!/bin/bash
+# Premier demarrage de l'instance Apex (genere par infra/ec2.tf). Installe Docker, monte le
+# volume de donnees et pose /usr/local/bin/apex-deploy. Les conteneurs sont lances par le
+# premier deploiement (.github/workflows/deploy.yml), puis a chaque demarrage par apex.service.
+set -euxo pipefail
+
+dnf install -y docker jq
+
+# Plugin docker compose (absent des depots Amazon Linux 2023), verifie par son empreinte.
+mkdir -p /usr/local/lib/docker/cli-plugins
+cd /tmp
+curl -fsSLo docker-compose "https://github.com/docker/compose/releases/download/${docker_compose_version}/docker-compose-linux-x86_64"
+curl -fsSLo docker-compose.sha256 "https://github.com/docker/compose/releases/download/${docker_compose_version}/docker-compose-linux-x86_64.sha256"
+echo "$(cut -d' ' -f1 docker-compose.sha256)  docker-compose" | sha256sum -c -
+install -m 0755 docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+
+# Journaux Docker bornes (le volume systeme est petit).
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
+JSON
+systemctl enable --now docker
+
+# Volume de donnees : attendu sous son identifiant, formate seulement s'il est vierge.
+DATA_DEV="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(data_volume_id, "-", "")}"
+for _ in $(seq 1 60); do [ -e "$DATA_DEV" ] && break; sleep 5; done
+[ -e "$DATA_DEV" ] || { echo "Volume de donnees introuvable : $DATA_DEV" >&2; exit 1; }
+if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
+  mkfs.xfs -L apex-data "$DATA_DEV"
+fi
+mkdir -p /opt/apex/data
+grep -q 'LABEL=apex-data' /etc/fstab || echo 'LABEL=apex-data /opt/apex/data xfs defaults,nofail 0 2' >> /etc/fstab
+mount -a
+
+mkdir -p /etc/apex /opt/apex/logs
+cat > /etc/apex/instance.env <<ENV
+AWS_REGION=${aws_region}
+ECR_REPOSITORY_URL=${ecr_repository_url}
+SSM_PREFIX=${ssm_prefix}
+APEX_PUBLIC_URL=${public_url}
+APEX_IDLE_MINUTES=${idle_minutes}
+ENV
+
+cat > /usr/local/bin/apex-deploy <<'SCRIPT'
+${apex_deploy_script}
+SCRIPT
+chmod 0755 /usr/local/bin/apex-deploy

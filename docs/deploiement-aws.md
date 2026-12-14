@@ -1,0 +1,381 @@
+# Déploiement d'Apex sur AWS
+
+Apex est servi à l'adresse **https://apex.crit-atlas.com**, depuis le compte AWS
+**groupe-crit-tooling (330328490458)**, région **Paris (eu-west-3)**. La connexion SSO CRIT
+(CritAD, pool Cognito `dev-crit-atlas`) est obligatoire avant d'atteindre l'application, comme
+pour `catalog.crit-atlas.com`.
+
+Ce document décrit :
+
+1. [l'architecture](#architecture) ;
+2. [la mise en place manuelle dans la console AWS et dans GitHub](#mise-en-place-manuelle), à faire **une seule fois**, dans l'ordre ;
+3. [la mise en service](#mise-en-service) ;
+4. [l'exploitation au quotidien](#exploitation) (réveil, déploiement, retour arrière, journaux, sauvegardes, secrets) ;
+5. [les coûts](#coûts) et [les limites connues](#limites-connues).
+
+Tout le reste de l'infrastructure est décrit en code dans [`infra/`](../infra) (OpenTofu) et
+appliqué depuis GitHub Actions : **rien d'autre ne se crée à la main**.
+
+---
+
+## Architecture
+
+```
+Navigateur
+   │ HTTPS
+   ▼
+CloudFront  apex.crit-atlas.com  (certificat ACM)
+   │  Lambda@Edge : connexion SSO CRIT obligatoire (Cognito dev-crit-atlas / CritAD, PKCE)
+   │
+   ├── /_apex/wake      → Lambda apex-wake : démarre l'instance si elle dort
+   ├── /_apex/*         → bucket S3 apex-static : page « Apex démarre… »
+   └── tout le reste    → instance EC2 (HTTP, port 80, en-tête secret X-Origin-Verify)
+                              │
+                              ▼
+                 EC2 t3.medium  (VPC dédié, Elastic IP, aucun port SSH)
+                 ┌──────────────────────── Docker ────────────────────────┐
+                 │ caddy :80  →  app Next.js :3000  →  PostgreSQL 16 :5432 │
+                 └─────────────────────────────────────────────────────────┘
+                 Volume EBS « apex-data » (20 Go, chiffré) : données PostgreSQL,
+                 snapshot quotidien conservé 7 jours
+```
+
+| Élément | Où | Rôle |
+|---|---|---|
+| Distribution CloudFront | tooling | HTTPS, SSO en bordure, page de réveil sur les erreurs 502/503/504 |
+| Lambda@Edge `apex-edge-auth` | tooling, us-east-1 | Vérifie le jeton SSO ; sinon redirige vers la connexion CritAD |
+| Certificat ACM `apex.crit-atlas.com` | tooling, us-east-1 | Validé par DNS dans la zone `crit-atlas.com` |
+| Enregistrements `apex.crit-atlas.com` (A, AAAA, validation ACM) | **shared-services** | Seule écriture d'Apex dans la zone partagée |
+| Client Cognito `apex-site` | **shared-services**, pool `dev-crit-atlas` | Connexion SSO, sans secret (PKCE) |
+| VPC `apex`, instance `apex`, Elastic IP, volume `apex-data` | tooling | Application et base de données |
+| Dépôt ECR `apex` | tooling | Images Docker, une par commit (tags immuables, 15 conservées) |
+| Paramètres SSM `/apex/*` | tooling | Secrets de l'application (chiffrés) |
+| Lambda `apex-wake` + bucket `apex-static-330328490458` | tooling | Réveil de l'instance |
+| Politique DLM | tooling | Snapshots quotidiens du volume de données |
+| Document SSM `apex-deploy` | tooling | Seule commande que le déploiement peut lancer sur l'instance |
+
+**Arrêt automatique.** Toutes les 5 minutes, l'instance regarde la date de la dernière requête
+reçue. Après **30 minutes sans requête**, elle s'arrête (arrêt, jamais suppression : les données
+restent sur le volume EBS).
+
+**Réveil.** Quand l'instance dort, CloudFront ne peut pas la joindre. Il affiche alors la page
+« Apex démarre… », qui démarre l'instance et recharge Apex dès qu'il répond, en **2 minutes
+environ**. Il suffit donc d'ouvrir https://apex.crit-atlas.com.
+
+**Deux connexions.** On passe d'abord le SSO CRIT (devant tout le site), puis on se connecte à
+son compte Apex. Brancher Apex directement sur le SSO est la prochaine étape prévue dans le
+README (« Connexion unique (SSO, OpenID Connect) »).
+
+### Pipelines GitHub Actions
+
+| Workflow | Déclencheur | Ce qu'il fait |
+|---|---|---|
+| [`ci.yml`](../.github/workflows/ci.yml) | chaque PR, `main` | `prisma validate`, `tsc --noEmit`, `next build`, `npm audit` (haute et critique), build de l'image Docker, `shellcheck` |
+| [`infra.yml`](../.github/workflows/infra.yml) | PR et `main` touchant `infra/` ; manuel | `tofu plan` en lecture seule, commenté sur la PR. **`apply` uniquement à la main** (environnement `infra-apply`) |
+| [`deploy.yml`](../.github/workflows/deploy.yml) | `main` (hors `infra/` et docs) ; manuel | CI, image poussée dans ECR (tag = SHA), démarrage de l'instance si besoin, document SSM `apex-deploy` (migrations, redémarrage, sonde de santé) |
+
+Aucune clé AWS n'est stockée dans GitHub : chaque workflow obtient des identifiants temporaires
+par **OIDC**, pour un rôle limité à ce qu'il doit faire.
+
+---
+
+## Mise en place manuelle
+
+> **À faire une seule fois, dans l'ordre.** Chaque étape indique le compte AWS concerné. Les
+> politiques IAM à coller sont dans [`infra/bootstrap/`](../infra/bootstrap) : relis-les dans la
+> PR avant de les créer.
+>
+> Rien dans ces étapes ne modifie une ressource existante : on ne fait qu'**ajouter** des
+> éléments nommés `apex…`.
+
+### Étape 1 : fournisseur OIDC GitHub (compte tooling)
+
+Le compte tooling n'a pas encore de fournisseur d'identité GitHub.
+
+1. Console du compte **groupe-crit-tooling**, service **IAM**, menu **Identity providers**, bouton **Add provider**.
+2. **Provider type** : `OpenID Connect`.
+3. **Provider URL** : `https://token.actions.githubusercontent.com`.
+4. **Audience** : `sts.amazonaws.com`.
+5. **Add provider**.
+
+Vérification : la liste contient `token.actions.githubusercontent.com`, de type `OpenID Connect`.
+
+### Étape 2 : bucket de l'état OpenTofu (compte tooling)
+
+1. Service **S3**, région **Europe (Paris) eu-west-3**, bouton **Create bucket**.
+2. **Bucket type** : General purpose. **Bucket name** : `apex-tooling-tfstate-330328490458`.
+3. **Object Ownership** : ACLs disabled.
+4. **Block all public access** : coché (les 4 cases).
+5. **Bucket Versioning** : `Enable` (on peut ainsi revenir à un état précédent).
+6. **Default encryption** : `SSE-S3`, **Bucket Key** : Enable.
+7. **Create bucket**.
+8. Ouvrir le bucket, onglet **Permissions**, **Bucket policy**, **Edit**. Coller [`infra/bootstrap/state-bucket-policy.json`](../infra/bootstrap/state-bucket-policy.json) (refuse tout accès sans TLS), puis **Save changes**.
+
+### Étape 3 : rôles OpenTofu (comptes tooling puis shared-services)
+
+Il faut quatre rôles. Ceux du compte **tooling** doivent exister avant ceux de
+**shared-services**, qui leur font confiance.
+
+#### 3a. `apex-tofu-plan` (compte tooling)
+
+Rôle en lecture seule, utilisé par le `plan` des PR et de `main`.
+
+1. **IAM**, **Roles**, **Create role**, puis **Custom trust policy**. Coller [`tooling-oidc-trust-plan.json`](../infra/bootstrap/tooling-oidc-trust-plan.json). **Next**.
+2. **Permissions** : cocher la politique gérée par AWS **`ReadOnlyAccess`**. **Next**.
+3. **Role name** : `apex-tofu-plan`. **Description** : `Apex - tofu plan (lecture seule), GitHub groupecrit/apex`. **Create role**.
+4. Ouvrir le rôle, onglet **Permissions**, **Add permissions**, **Create inline policy**, onglet **JSON**. Coller [`tooling-plan-policy.json`](../infra/bootstrap/tooling-plan-policy.json). **Next**, nom `apex-tofu-plan`, **Create policy**.
+
+Cette politique intégrée donne accès à l'état OpenTofu. Elle **interdit aussi de lire les
+données des autres équipes** : paramètres SSM hors `/apex`, objets S3, secrets, tables DynamoDB,
+journaux, configuration des autres fonctions Lambda.
+
+#### 3b. `apex-tofu-apply` (compte tooling)
+
+Rôle d'écriture, utilisé uniquement par l'`apply` manuel.
+
+1. **Create role**, puis **Custom trust policy**. Coller [`tooling-oidc-trust-apply.json`](../infra/bootstrap/tooling-oidc-trust-apply.json) : seul l'environnement GitHub `infra-apply` peut endosser ce rôle. **Next**.
+2. **Permissions** : cocher **`PowerUserAccess`**. **Next**.
+3. **Role name** : `apex-tofu-apply`. **Create role**.
+4. **Create inline policy**, onglet **JSON**. Coller [`tooling-apply-policy.json`](../infra/bootstrap/tooling-apply-policy.json). Nom `apex-tofu-apply`, **Create policy**.
+
+Cette politique intégrée ajoute deux choses :
+- le droit de gérer **uniquement** les rôles IAM `apex-*` ;
+- des **interdictions explicites** de toucher aux ressources des autres équipes : instances,
+  volumes, VPC et IP sans l'étiquette `Project=apex`, fonctions Lambda, dépôts ECR, buckets et
+  paramètres SSM qui ne sont pas ceux d'Apex.
+
+#### 3c. `apex-tofu-plan` (compte shared-services)
+
+1. Console du compte **groupe-crit-sharedservices (288081704369)**, **IAM**, **Roles**, **Create role**, puis **Custom trust policy**. Coller [`shared-trust-plan.json`](../infra/bootstrap/shared-trust-plan.json). **Next**.
+2. Ne cocher **aucune** politique gérée. **Next**.
+3. **Role name** : `apex-tofu-plan`. **Create role**.
+4. **Create inline policy**, onglet **JSON**. Coller [`shared-plan-policy.json`](../infra/bootstrap/shared-plan-policy.json). Nom `apex-tofu-plan`, **Create policy**.
+
+Ce rôle ne peut que lire les zones Route 53 et le pool Cognito `dev-crit-atlas`.
+
+#### 3d. `apex-tofu-apply` (compte shared-services)
+
+1. **Create role**, puis **Custom trust policy**. Coller [`shared-trust-apply.json`](../infra/bootstrap/shared-trust-apply.json). **Next**, aucune politique gérée, **Next**.
+2. **Role name** : `apex-tofu-apply`. **Create role**.
+3. **Create inline policy**, onglet **JSON**. Coller [`shared-apply-policy.json`](../infra/bootstrap/shared-apply-policy.json). Nom `apex-tofu-apply`, **Create policy**.
+
+Les droits d'écriture de ce rôle sont limités :
+- dans Route 53, il ne peut créer ou modifier **que** `apex.crit-atlas.com` et ses sous-noms
+  (validation ACM). Les autres enregistrements, dont `catalog`, `api-dev` et `tooling`, sont
+  hors d'atteinte ;
+- dans Cognito, il peut gérer les clients du pool `dev-crit-atlas`. IAM ne permet pas de
+  restreindre ce droit à un seul client : OpenTofu ne touche qu'au client `apex-site`, et
+  l'`apply` ne part que de `main`, après relecture.
+
+### Étape 4 : secrets de l'application (compte tooling)
+
+Les secrets sont créés à la main et **ne passent jamais par OpenTofu ni par GitHub**.
+
+**Générer les valeurs.** Dans le compte tooling, ouvrir **CloudShell** (icône en bas à gauche de
+la console) et lancer :
+
+```bash
+echo "NEXTAUTH_SECRET     : $(openssl rand -base64 48 | tr -d '\n')"
+echo "JIRA_ENCRYPTION_KEY : $(openssl rand -base64 48 | tr -d '\n')"
+echo "POSTGRES_PASSWORD   : $(openssl rand -hex 32)"
+```
+
+Copie chaque valeur au fur et à mesure dans le paramètre correspondant ci-dessous, puis ferme
+CloudShell. Ne conserve ces valeurs nulle part ailleurs : SSM en est la seule source.
+
+**Créer les paramètres.** Service **Systems Manager**, menu **Parameter Store**, bouton
+**Create parameter**, région **eu-west-3**. Pour chaque ligne du tableau : **Tier** `Standard`,
+**Type** `SecureString`, **KMS key source** `My current account`, clé `alias/aws/ssm`.
+
+| Name | Obligatoire | Valeur |
+|---|---|---|
+| `/apex/NEXTAUTH_SECRET` | oui | valeur générée ci-dessus. La changer déconnecte tout le monde |
+| `/apex/JIRA_ENCRYPTION_KEY` | oui | valeur générée ci-dessus |
+| `/apex/POSTGRES_PASSWORD` | oui | valeur générée ci-dessus (lettres et chiffres uniquement, elle entre dans une URL) |
+| `/apex/ANTHROPIC_API_KEY` | pour les imports IA | clé d'API Anthropic, à saisir **toi-même** |
+| `/apex/APEX_AI_DAILY_LIMIT` | non | nombre d'analyses IA par jour (30 par défaut) |
+| `/apex/JIRA_ENCRYPTION_KEY_PREVIOUS` | non | uniquement pendant un changement de clé Jira |
+
+`/apex/ORIGIN_VERIFY_SECRET` n'est **pas** à créer : OpenTofu le génère, parce que CloudFront
+doit aussi le connaître.
+
+> ⚠️ Ne change jamais `/apex/POSTGRES_PASSWORD` après la mise en service : la base est
+> initialisée avec ce mot de passe au premier démarrage. Pour le changer, il faut aussi le
+> changer dans PostgreSQL (voir [Changer un secret](#changer-un-secret)).
+
+### Étape 5 : configuration du dépôt GitHub `groupecrit/apex`
+
+**Environnements** (Settings, Environments, New environment) :
+
+| Environnement | Deployment branches | Utilisé par |
+|---|---|---|
+| `infra-apply` | **Selected branches** : `main` | `apply` OpenTofu |
+| `production` | **Selected branches** : `main` | Déploiement de l'application |
+
+**Variables du dépôt** (Settings, Secrets and variables, Actions, onglet **Variables**,
+**New repository variable**) :
+
+| Variable | Valeur |
+|---|---|
+| `APEX_TOFU_PLAN_ROLE_ARN` | `arn:aws:iam::330328490458:role/apex-tofu-plan` |
+| `APEX_TOFU_APPLY_ROLE_ARN` | `arn:aws:iam::330328490458:role/apex-tofu-apply` |
+| `APEX_SHARED_PLAN_ROLE_ARN` | `arn:aws:iam::288081704369:role/apex-tofu-plan` |
+| `APEX_SHARED_APPLY_ROLE_ARN` | `arn:aws:iam::288081704369:role/apex-tofu-apply` |
+
+Ce ne sont que des identifiants de rôles, pas des secrets : sans le jeton OIDC du dépôt, ils ne
+donnent aucun accès.
+
+Trois autres variables (`APEX_DEPLOY_ROLE_ARN`, `APEX_INSTANCE_ID`, `APEX_ECR_REPOSITORY`)
+seront renseignées après le premier `apply`, à l'étape 7.
+
+---
+
+## Mise en service
+
+### Étape 6 : créer l'infrastructure
+
+1. Merger la PR, ou lancer d'abord le `plan` depuis sa branche pour le relire.
+2. GitHub, onglet **Actions**, workflow **Infra (tofu)**, **Run workflow**, branche `main`, action **`apply`**.
+3. Relire le plan affiché dans le journal du job : il ne doit **créer** que des ressources (`apex…`), jamais en modifier ou en supprimer d'existantes. Comptez environ 10 à 15 minutes : la diffusion de CloudFront et de Lambda@Edge est lente.
+
+### Étape 7 : renseigner les variables de déploiement
+
+Le résumé du job `apply` affiche les sorties OpenTofu. Créer trois variables du dépôt :
+
+| Variable | Sortie OpenTofu |
+|---|---|
+| `APEX_DEPLOY_ROLE_ARN` | `github_deploy_role_arn` |
+| `APEX_INSTANCE_ID` | `instance_id` |
+| `APEX_ECR_REPOSITORY` | `ecr_repository_url` |
+
+### Étape 8 : premier déploiement
+
+**Actions**, workflow **Deploy**, **Run workflow**, branche `main`, champ *tag* vide. Le workflow
+construit l'image, démarre l'instance et lance Apex. Comptez environ 10 minutes la première fois.
+
+### Étape 9 : créer le premier compte, tout de suite
+
+Ouvrir https://apex.crit-atlas.com, se connecter avec le SSO CRIT, puis aller sur `/register`
+et créer le premier compte (il devient administrateur). Créer ensuite l'espace et inviter
+l'équipe depuis la page **Membres**.
+
+> Tant qu'aucun compte n'existe, toute personne qui passe le SSO CRIT peut s'inscrire comme
+> premier utilisateur. Ne pas laisser l'instance vide.
+
+---
+
+## Exploitation
+
+### Déployer
+
+Chaque merge sur `main` qui touche l'application déploie automatiquement. Les changements de
+`infra/` et de la documentation ne déclenchent pas de déploiement.
+
+### Revenir à une version précédente
+
+**Actions**, **Deploy**, **Run workflow**, puis saisir dans *tag* le SHA complet du commit à
+remettre en ligne (une des 15 dernières images conservées dans ECR).
+
+⚠️ Les migrations Prisma ne sont pas annulées. Revenir avant une migration qui a supprimé ou
+renommé une colonne demande une restauration de sauvegarde.
+
+### Consulter les journaux ou ouvrir un terminal sur l'instance
+
+Il n'y a pas de SSH. On passe par **EC2**, instance `apex`, **Connect**, onglet
+**Session Manager**, **Connect**. L'instance doit être démarrée : ouvrir Apex la réveille.
+
+```bash
+sudo -i
+cd /opt/apex/deploy
+docker compose --env-file /opt/apex/env/compose.env ps
+docker compose --env-file /opt/apex/env/compose.env logs --tail 200 app
+journalctl -u apex.service -u apex-idle-stop.service --since today
+cat /opt/apex/IMAGE_TAG                     # version déployée
+```
+
+### Arrêter ou démarrer l'instance à la main
+
+**EC2**, instance `apex`, **Instance state**, **Stop instance** ou **Start instance**. On peut
+aussi simplement attendre : l'instance s'arrête seule après 30 minutes sans visite, et
+redémarre seule à la visite suivante.
+
+### Sauvegardes et restauration
+
+Un snapshot du volume `apex-data` est pris chaque jour à 02:00 UTC et conservé 7 jours
+(**EC2**, **Snapshots**, étiquette `SnapshotCreator = apex-dlm`).
+
+Pour restaurer :
+1. Arrêter l'instance.
+2. **Snapshots**, choisir le snapshot, **Create volume from snapshot**, dans la même zone (`eu-west-3a`), type gp3, chiffré.
+3. Détacher le volume `apex-data` actuel de l'instance (**Volumes**, **Detach volume**), puis attacher le nouveau sur `/dev/sdf`.
+4. Démarrer l'instance.
+5. Mettre à jour l'état OpenTofu pour qu'il suive le nouveau volume (`tofu import` / `tofu state rm`). Demander de l'aide avant si besoin : `prevent_destroy` protège l'ancien volume contre une suppression par erreur.
+
+### Changer un secret
+
+1. Modifier la valeur dans **Parameter Store** (`/apex/...`).
+2. Redémarrer l'instance, ou relancer un déploiement : les secrets sont relus à chaque démarrage.
+
+Cas particuliers :
+- **`NEXTAUTH_SECRET`** : tout le monde est déconnecté.
+- **`JIRA_ENCRYPTION_KEY`** : mettre d'abord l'ancienne valeur dans `/apex/JIRA_ENCRYPTION_KEY_PREVIOUS`, puis suivre la procédure de rotation du README.
+- **`POSTGRES_PASSWORD`** : changer d'abord le mot de passe dans PostgreSQL depuis Session Manager (`docker compose exec db psql -U apex -c "ALTER USER apex PASSWORD '...'"`), puis dans SSM, puis redémarrer.
+
+### Remplacer l'instance
+
+Il faut remplacer l'instance pour passer à une nouvelle AMI ou pour appliquer un changement du
+user-data. Les données ne sont pas touchées : elles sont sur le volume `apex-data`, qui est
+conservé.
+
+Procédure : lancer un `apply` avec le remplacement explicite de `aws_instance.apex` (désactiver
+d'abord la protection `disable_api_termination`), puis relancer **Deploy**.
+
+---
+
+## Coûts
+
+Estimation pour 4 h par jour, 5 jours par semaine (environ 97 h de fonctionnement par mois avec
+les 30 minutes d'inactivité avant chaque arrêt), aux prix publics de la région Paris :
+
+| Poste | Estimation par mois |
+|---|---|
+| EC2 t3.medium (environ 97 h) | ~4,6 $ |
+| EBS gp3 10 Go (système) + 20 Go (données) | ~2,8 $ |
+| Elastic IP (facturée 24 h sur 24, instance arrêtée comprise) | ~3,7 $ |
+| Snapshots (7 jours, incrémentaux) | ~0,5 à 1 $ |
+| ECR (15 images) | ~0,2 $ |
+| CloudFront, Lambda@Edge, Lambda de réveil, S3, SSM | ~0 à 1 $ |
+| **Total** | **~12 à 14 $ par mois** |
+
+L'Elastic IP est nécessaire : sans elle, l'adresse de l'instance changerait à chaque
+redémarrage et CloudFront ne saurait plus où la joindre. Les prix peuvent évoluer : vérifier
+avec le simulateur de prix AWS.
+
+---
+
+## Limites connues
+
+- **CloudFront parle à l'instance en HTTP.** Le visiteur est en HTTPS jusqu'à CloudFront.
+  Ensuite, l'instance n'accepte que les serveurs CloudFront (groupe de sécurité) et l'en-tête
+  secret de la distribution Apex (Caddy). Évolution possible : un certificat sur l'instance,
+  validé par DNS dans la zone `tooling.crit-atlas.com`.
+- **Deux connexions** (SSO CRIT, puis compte Apex), tant qu'Apex n'est pas branché sur le SSO.
+- **La page « Apex démarre… » remplace aussi les erreurs 502, 503 et 504 de l'application
+  elle-même.** Si Apex plante alors que l'instance tourne, la page finit par afficher « Apex ne
+  répond pas ». Consulter alors les journaux.
+- **Connexion SSO expirée** (8 heures) : un appel de l'application reçoit une erreur 401, et
+  recharger la page suffit pour se reconnecter.
+- **Un seul serveur.** Une panne de l'instance ou de sa zone de disponibilité rend Apex
+  indisponible jusqu'au redémarrage. Les données sont protégées par les snapshots quotidiens.
+
+## Désinstaller
+
+1. Retirer `prevent_destroy` du volume de données (si les données ne servent plus) et `disable_api_termination` de l'instance, puis lancer `tofu destroy` depuis un poste avec les deux profils SSO.
+2. Supprimer à la main ce qui a été créé dans les étapes 1 à 4 :
+   - les rôles `apex-tofu-*` dans les deux comptes ;
+   - le bucket d'état ;
+   - les paramètres `/apex/*` ;
+   - le fournisseur OIDC GitHub, **seulement s'il ne sert à rien d'autre**.
+
+Les fonctions Lambda@Edge ne peuvent être supprimées que quelques heures après le retrait de la
+distribution : relancer `destroy` si nécessaire.

@@ -137,6 +137,8 @@ Si le trafic sortant doit passer par un proxy :
 
 ## Avant une mise en production
 
+> L'instance de production du Groupe CRIT (https://apex.crit-atlas.com, AWS) est décrite dans [docs/deploiement-aws.md](docs/deploiement-aws.md) : architecture, mise en place, CI/CD et exploitation. Les points ci-dessous y sont déjà traités.
+
 - Place Apex derrière un **proxy inverse HTTPS** qui renseigne `X-Forwarded-For` avec l'adresse réelle du client, et n'expose jamais directement le port de Node : les limites par adresse IP reposent sur cet en-tête.
 - Utilise des secrets forts et uniques, et renseigne `NEXTAUTH_URL` avec l'adresse publique.
 - Applique les migrations avec `npx prisma migrate deploy`, jamais avec `migrate dev`.

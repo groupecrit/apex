@@ -1,0 +1,9 @@
+[Unit]
+Description=Verifie toutes les 5 minutes si Apex est inactif
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

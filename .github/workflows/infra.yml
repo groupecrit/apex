@@ -1,0 +1,188 @@
+name: Infra (tofu)
+
+# Meme principe que atlas-catalog/.github/workflows/infra.yml :
+# - plan automatique et en lecture seule sur les PR et sur main (commentaire sur la PR) ;
+# - apply MANUEL uniquement : Actions -> Infra (tofu) -> Run workflow -> apply.
+#   Le role d'apply ne peut etre endosse que depuis l'environnement GitHub "infra-apply" :
+#   ni une PR ni un merge ne peuvent obtenir ses identifiants.
+#
+# Roles (crees a la main, docs/deploiement-aws.md) - variables du depot :
+#   APEX_TOFU_PLAN_ROLE_ARN    tooling, lecture seule
+#   APEX_TOFU_APPLY_ROLE_ARN   tooling, ecriture
+#   APEX_SHARED_PLAN_ROLE_ARN  shared-services, lecture (zone crit-atlas.com, pool Cognito)
+#   APEX_SHARED_APPLY_ROLE_ARN shared-services, ecriture limitee a apex.crit-atlas.com et au client Cognito Apex
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - "deploy/host/**"
+      - ".github/workflows/infra.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "deploy/host/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "plan (lecture seule) ou apply (modifie l'infrastructure)"
+        required: true
+        default: plan
+        type: choice
+        options: [plan, apply]
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: infra-tofu
+  cancel-in-progress: false
+
+env:
+  TOFU_VERSION: "1.13.11"
+  AWS_REGION: eu-west-3
+
+jobs:
+  plan:
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'plan'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Format
+        run: |
+          if ! tofu fmt -check -recursive -diff; then
+            echo "::warning::Fichiers .tf a reformater : lancer 'tofu fmt -recursive' dans infra/."
+          fi
+
+      - name: Identifiants AWS (OIDC -> apex-tofu-plan)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.APEX_TOFU_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Init
+        run: tofu init -input=false
+
+      - name: Validate
+        run: tofu validate
+
+      - name: Plan
+        id: plan
+        env:
+          TF_VAR_shared_services_role_arn: ${{ vars.APEX_SHARED_PLAN_ROLE_ARN }}
+        run: |
+          set +e
+          tofu plan -input=false -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          cat plan.txt
+          if [ "$code" = "1" ]; then exit 1; fi
+
+      - name: Resume
+        if: always()
+        run: |
+          {
+            echo "## \`tofu plan\`"
+            case "${{ steps.plan.outputs.exitcode }}" in
+              0) echo "Aucun changement : main et l'infrastructure sont alignes." ;;
+              2) echo "**Changements en attente.** Pour appliquer : Actions -> Infra (tofu) -> Run workflow -> apply." ;;
+              *) echo "Le plan a echoue." ;;
+            esac
+            echo
+            echo '```terraform'
+            tail -c 60000 plan.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commenter le plan sur la PR
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          PLAN_EXIT_CODE: ${{ steps.plan.outputs.exitcode }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- apex-tofu-plan -->';
+            const code = process.env.PLAN_EXIT_CODE;
+            let plan = '';
+            try { plan = fs.readFileSync('infra/plan.txt', 'utf8'); } catch {}
+            const MAX = 55000;
+            const clipped = plan.length > MAX;
+            if (clipped) plan = plan.slice(-MAX);
+            const heading = code === '0' ? '✅ `tofu plan` : aucun changement'
+              : code === '2' ? '📋 `tofu plan` : changements en attente'
+              : '❌ `tofu plan` a échoué';
+            const body = [
+              marker, `## ${heading}`, '',
+              code === '2' ? "> Merger n'applique rien. Apply manuel : Actions → **Infra (tofu)** → Run workflow → `apply`." : '',
+              clipped ? '> _Sortie tronquée : début du plan dans le journal du job._' : '',
+              '', '```terraform', plan.trim() || '(pas de sortie)', '```',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+
+  apply:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+    runs-on: ubuntu-latest
+    # Frontiere d'identifiants : le role d'apply ne fait confiance qu'a
+    # repo:groupecrit/apex:environment:infra-apply. Limiter l'environnement a la branche main
+    # dans Settings -> Environments.
+    environment:
+      name: infra-apply
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Identifiants AWS (OIDC -> apex-tofu-apply)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.APEX_TOFU_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Init
+        run: tofu init -input=false
+
+      # Plan et apply dans le meme job, a partir du meme fichier : ce qui est applique est
+      # exactement ce qui est affiche.
+      - name: Plan
+        env:
+          TF_VAR_shared_services_role_arn: ${{ vars.APEX_SHARED_APPLY_ROLE_ARN }}
+        run: tofu plan -input=false -no-color -lock-timeout=5m -out=tfplan
+
+      - name: Apply
+        env:
+          TF_VAR_shared_services_role_arn: ${{ vars.APEX_SHARED_APPLY_ROLE_ARN }}
+        run: tofu apply -input=false -no-color -lock-timeout=5m tfplan
+
+      - name: Sorties (a reporter dans les variables GitHub)
+        run: |
+          {
+            echo "## Sorties OpenTofu"
+            echo '```'
+            tofu output
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

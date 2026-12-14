@@ -1,0 +1,170 @@
+name: Deploy
+
+# Deploie main sur https://apex.crit-atlas.com (compte AWS groupe-crit-tooling).
+#
+#   1. CI complete (ci.yml) ;
+#   2. image construite et poussee dans ECR, taguee avec le SHA du commit (tags immuables) ;
+#   3. instance demarree si elle dormait ;
+#   4. document SSM apex-deploy lance sur l'instance (pas de SSH, pas de commande libre) ;
+#      il applique les migrations et attend la sonde de sante.
+#
+# L'instance se rendort seule apres 30 minutes sans visite.
+# Retour arriere : Actions -> Deploy -> Run workflow, avec le SHA d'une version precedente.
+#
+# Identifiants : OIDC -> role apex-github-deploy (cree par infra/), endossable uniquement par
+# l'environnement GitHub "production". Variables du depot : voir docs/deploiement-aws.md.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "infra/**"
+      - "docs/**"
+      - "**/*.md"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "SHA d'une image deja dans ECR a redeployer (retour arriere). Vide = construire le commit choisi."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-3
+
+jobs:
+  ci:
+    if: inputs.tag == ''
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
+    # Retour arriere (tag fourni) : la CI n'est pas relancee, l'image a deja ete verifiee.
+    if: always() && (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && inputs.tag != ''))
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://apex.crit-atlas.com
+    env:
+      ECR_REPOSITORY: ${{ vars.APEX_ECR_REPOSITORY }}
+      INSTANCE_ID: ${{ vars.APEX_INSTANCE_ID }}
+      TAG: ${{ inputs.tag != '' && inputs.tag || github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verifier la configuration du depot
+        run: |
+          for v in APEX_DEPLOY_ROLE_ARN APEX_ECR_REPOSITORY APEX_INSTANCE_ID; do
+            [ -n "${!v}" ] || { echo "::error::Variable GitHub $v absente (voir docs/deploiement-aws.md)"; exit 1; }
+          done
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "::error::Tag invalide : $TAG"; exit 1; }
+        env:
+          APEX_DEPLOY_ROLE_ARN: ${{ vars.APEX_DEPLOY_ROLE_ARN }}
+          APEX_ECR_REPOSITORY: ${{ vars.APEX_ECR_REPOSITORY }}
+          APEX_INSTANCE_ID: ${{ vars.APEX_INSTANCE_ID }}
+
+      - name: Identifiants AWS (OIDC -> apex-github-deploy)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.APEX_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Connexion a ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: L'image existe-t-elle deja ?
+        id: image
+        env:
+          ROLLBACK_TAG: ${{ inputs.tag }}
+        run: |
+          repo_name="${ECR_REPOSITORY#*/}"
+          if aws ecr describe-images --repository-name "$repo_name" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Image $TAG deja presente dans ECR : pas de nouveau build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ -n "$ROLLBACK_TAG" ]; then
+              echo "::error::L'image $TAG n'existe pas dans ECR : impossible de revenir a cette version."
+              exit 1
+            fi
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.image.outputs.exists == 'false'
+
+      - name: Build et publication de l'image
+        if: steps.image.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: ${{ env.ECR_REPOSITORY }}:${{ env.TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Demarrer l'instance si elle dort
+        run: |
+          state() { aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text; }
+          s="$(state)"
+          echo "Etat de l'instance : $s"
+          if [ "$s" = "stopping" ]; then
+            aws ec2 wait instance-stopped --instance-ids "$INSTANCE_ID"
+            s=stopped
+          fi
+          if [ "$s" = "stopped" ]; then
+            aws ec2 start-instances --instance-ids "$INSTANCE_ID" >/dev/null
+          fi
+          aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+
+          echo "Attente de l'agent SSM..."
+          for _ in $(seq 1 60); do
+            ping="$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null || true)"
+            [ "$ping" = "Online" ] && { echo "Agent SSM en ligne."; exit 0; }
+            sleep 5
+          done
+          echo "::error::L'agent SSM de l'instance ne repond pas apres 5 minutes."
+          exit 1
+
+      - name: Deployer sur l'instance (document SSM apex-deploy)
+        run: |
+          cmd_id="$(aws ssm send-command \
+            --document-name apex-deploy \
+            --instance-ids "$INSTANCE_ID" \
+            --parameters "tag=$TAG" \
+            --comment "apex ${TAG:0:12} (run $GITHUB_RUN_ID)" \
+            --query 'Command.CommandId' --output text)"
+          echo "Commande SSM : $cmd_id"
+
+          status=Pending
+          for _ in $(seq 1 180); do
+            sleep 5
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || echo Pending)"
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+
+          echo "::group::Sortie du deploiement"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text || true
+          echo "::endgroup::"
+
+          if [ "$status" != "Success" ]; then
+            echo "::error::Deploiement en echec (statut SSM : $status). Voir la sortie ci-dessus ; pour revenir a la version precedente, relancer ce workflow avec son SHA."
+            exit 1
+          fi
+          {
+            echo "### Apex deploye"
+            echo "- Version : \`$TAG\`"
+            echo "- Adresse : https://apex.crit-atlas.com"
+          } >> "$GITHUB_STEP_SUMMARY"

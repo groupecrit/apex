@@ -1,0 +1,147 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StateReadWrite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458"
+    },
+    {
+      "Sid": "StateObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/*"
+    },
+    {
+      "Sid": "HopToSharedServicesApplyRole",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::288081704369:role/apex-tofu-apply"
+    },
+    {
+      "Sid": "IamApexRolesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:UpdateRole",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PassRole",
+        "iam:CreateInstanceProfile",
+        "iam:DeleteInstanceProfile",
+        "iam:AddRoleToInstanceProfile",
+        "iam:RemoveRoleFromInstanceProfile",
+        "iam:TagInstanceProfile"
+      ],
+      "Resource": [
+        "arn:aws:iam::330328490458:role/apex-*",
+        "arn:aws:iam::330328490458:instance-profile/apex-*"
+      ]
+    },
+    {
+      "Sid": "IamRead",
+      "Effect": "Allow",
+      "Action": [
+        "iam:Get*",
+        "iam:List*"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LambdaEdgeServiceLinkedRoles",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": [
+            "replicator.lambda.amazonaws.com",
+            "logger.cloudfront.amazonaws.com"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ProtectOtherTeamsEc2",
+      "Effect": "Deny",
+      "Action": [
+        "ec2:TerminateInstances",
+        "ec2:StopInstances",
+        "ec2:StartInstances",
+        "ec2:RebootInstances",
+        "ec2:ModifyInstanceAttribute",
+        "ec2:DeleteVolume",
+        "ec2:DetachVolume",
+        "ec2:DeleteSecurityGroup",
+        "ec2:DeleteVpc",
+        "ec2:DeleteSubnet",
+        "ec2:DeleteRouteTable",
+        "ec2:DeleteInternetGateway",
+        "ec2:ReleaseAddress",
+        "ec2:DisassociateAddress"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:ResourceTag/Project": "apex"
+        }
+      }
+    },
+    {
+      "Sid": "ProtectOtherTeamsLambdaAndEcr",
+      "Effect": "Deny",
+      "Action": [
+        "lambda:DeleteFunction",
+        "lambda:UpdateFunctionCode",
+        "lambda:UpdateFunctionConfiguration",
+        "lambda:AddPermission",
+        "lambda:RemovePermission",
+        "ecr:DeleteRepository",
+        "ecr:BatchDeleteImage",
+        "ecr:PutLifecyclePolicy",
+        "ecr:SetRepositoryPolicy"
+      ],
+      "NotResource": [
+        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*",
+        "arn:aws:lambda:us-east-1:330328490458:function:apex-*",
+        "arn:aws:ecr:eu-west-3:330328490458:repository/apex"
+      ]
+    },
+    {
+      "Sid": "ProtectOtherTeamsS3AndSsm",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteBucket",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "ssm:PutParameter",
+        "ssm:DeleteParameter",
+        "ssm:DeleteDocument",
+        "ssm:UpdateDocument"
+      ],
+      "NotResource": [
+        "arn:aws:s3:::apex-tooling-tfstate-330328490458",
+        "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/*",
+        "arn:aws:s3:::apex-static-330328490458",
+        "arn:aws:s3:::apex-static-330328490458/*",
+        "arn:aws:ssm:eu-west-3:330328490458:parameter/apex/*",
+        "arn:aws:ssm:eu-west-3:330328490458:document/apex-deploy"
+      ]
+    }
+  ]
+}
