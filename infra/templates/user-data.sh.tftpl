@@ -14,14 +14,10 @@ curl -fsSLo docker-compose.sha256 "https://github.com/docker/compose/releases/do
 echo "$(cut -d' ' -f1 docker-compose.sha256)  docker-compose" | sha256sum -c -
 install -m 0755 docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
 
-# Journaux Docker bornes (le volume systeme est petit).
-mkdir -p /etc/docker
-cat > /etc/docker/daemon.json <<'JSON'
-{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
-JSON
-systemctl enable --now docker
-
-# Volume de donnees : attendu sous son identifiant, formate seulement s'il est vierge.
+# --- Volume de donnees -------------------------------------------------------------------
+# Attendu sous son identifiant, formate seulement s'il est vierge. Un fichier temoin est pose
+# sur le volume : install.sh refuse de lancer Apex s'il ne le voit pas (volume absent ou non
+# monte), pour que PostgreSQL n'initialise jamais une base vide sur le disque systeme.
 DATA_DEV="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(data_volume_id, "-", "")}"
 for _ in $(seq 1 60); do [ -e "$DATA_DEV" ] && break; sleep 5; done
 [ -e "$DATA_DEV" ] || { echo "Volume de donnees introuvable : $DATA_DEV" >&2; exit 1; }
@@ -30,12 +26,32 @@ if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
 fi
 mkdir -p /opt/apex/data
 grep -q 'LABEL=apex-data' /etc/fstab || echo 'LABEL=apex-data /opt/apex/data xfs defaults,nofail 0 2' >> /etc/fstab
-mount -a
+systemctl daemon-reload
+mount /opt/apex/data
+mountpoint -q /opt/apex/data
+touch /opt/apex/data/.apex-data-volume
 
+# --- Docker --------------------------------------------------------------------------------
+# Docker ne demarre que si le volume de donnees est monte : sans lui, aucun conteneur (dont
+# PostgreSQL, relance automatiquement par Docker) ne peut demarrer. Echec ferme.
+mkdir -p /etc/systemd/system/docker.service.d
+cat > /etc/systemd/system/docker.service.d/apex-data.conf <<'UNIT'
+[Unit]
+RequiresMountsFor=/opt/apex/data
+UNIT
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
+JSON
+systemctl daemon-reload
+systemctl enable --now docker
+
+# --- Configuration et script de deploiement ------------------------------------------------
 mkdir -p /etc/apex /opt/apex/logs
 cat > /etc/apex/instance.env <<ENV
 AWS_REGION=${aws_region}
 ECR_REPOSITORY_URL=${ecr_repository_url}
+HOST_CONFIG_BUCKET=${host_config_bucket}
 SSM_PREFIX=${ssm_prefix}
 APEX_PUBLIC_URL=${public_url}
 APEX_IDLE_MINUTES=${idle_minutes}

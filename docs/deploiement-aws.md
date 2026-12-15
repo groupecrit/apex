@@ -53,6 +53,8 @@ CloudFront  apex.crit-atlas.com  (certificat ACM)
 | Lambda `apex-wake` + bucket `apex-static-330328490458` | tooling | Réveil de l'instance |
 | Politique DLM | tooling | Snapshots quotidiens du volume de données |
 | Document SSM `apex-deploy` | tooling | Seule commande que le déploiement peut lancer sur l'instance |
+| Bucket `apex-host-config-330328490458` | tooling | Fichiers de l'hôte (`deploy/`), écrits uniquement par l'`apply` |
+| Limite de permissions `apex-boundary` | tooling | Plafond de tous les rôles créés par OpenTofu (créée à la main) |
 
 **Arrêt automatique.** Toutes les 5 minutes, l'instance regarde la date de la dernière requête
 reçue. Après **30 minutes sans requête**, elle s'arrête (arrêt, jamais suppression : les données
@@ -111,40 +113,65 @@ Vérification : la liste contient `token.actions.githubusercontent.com`, de type
 7. **Create bucket**.
 8. Ouvrir le bucket, onglet **Permissions**, **Bucket policy**, **Edit**. Coller [`infra/bootstrap/state-bucket-policy.json`](../infra/bootstrap/state-bucket-policy.json) (refuse tout accès sans TLS), puis **Save changes**.
 
-### Étape 3 : rôles OpenTofu (comptes tooling puis shared-services)
+### Étape 3 : limite de permissions et rôles OpenTofu (comptes tooling puis shared-services)
 
-Il faut quatre rôles. Ceux du compte **tooling** doivent exister avant ceux de
-**shared-services**, qui leur font confiance.
+Il faut une limite de permissions et quatre rôles. Ceux du compte **tooling** doivent exister
+avant ceux de **shared-services**, qui leur font confiance.
 
-#### 3a. `apex-tofu-plan` (compte tooling)
+**Aucun de ces rôles ne reçoit de politique gérée large** (`ReadOnlyAccess`,
+`PowerUserAccess`, etc.). Leurs droits sont limités aux ressources d'Apex : noms `apex-*`,
+étiquette `Project=apex`, ou identifiants précis.
 
-Rôle en lecture seule, utilisé par le `plan` des PR et de `main`.
+#### 3a. Limite de permissions `apex-boundary` (compte tooling)
+
+Elle plafonne ce que peut faire **tout rôle créé par OpenTofu** : instance, Lambda,
+sauvegardes, déploiement. Le rôle d'`apply` ne peut créer ou modifier un rôle `apex-*` que si
+ce rôle porte cette limite, et il ne peut ni la modifier ni la retirer. Même un `apply` qui
+tournerait mal ne peut donc pas fabriquer un rôle plus puissant qu'elle.
+
+1. **IAM**, **Policies**, **Create policy**, onglet **JSON**. Coller [`permissions-boundary-policy.json`](../infra/bootstrap/permissions-boundary-policy.json). **Next**.
+2. **Policy name** : `apex-boundary` (exactement ce nom). **Description** : `Apex - limite de permissions des roles crees par OpenTofu`. **Create policy**.
+
+#### 3b. `apex-tofu-plan` (compte tooling)
+
+Rôle en lecture seule, utilisé par le `plan` des PR et de `main`. Le code d'une PR pas encore
+relue peut s'en servir : il ne lit donc **que la configuration des ressources d'Apex**. Il n'a
+accès à aucune donnée : ni secret de l'application (seul le secret d'origine CloudFront est
+lisible), ni journaux, ni objets S3 ou configuration des autres équipes.
 
 1. **IAM**, **Roles**, **Create role**, puis **Custom trust policy**. Coller [`tooling-oidc-trust-plan.json`](../infra/bootstrap/tooling-oidc-trust-plan.json). **Next**.
-2. **Permissions** : cocher la politique gérée par AWS **`ReadOnlyAccess`**. **Next**.
+2. **Permissions** : ne cocher **aucune** politique. **Next**.
 3. **Role name** : `apex-tofu-plan`. **Description** : `Apex - tofu plan (lecture seule), GitHub groupecrit/apex`. **Create role**.
 4. Ouvrir le rôle, onglet **Permissions**, **Add permissions**, **Create inline policy**, onglet **JSON**. Coller [`tooling-plan-policy.json`](../infra/bootstrap/tooling-plan-policy.json). **Next**, nom `apex-tofu-plan`, **Create policy**.
 
-Cette politique intégrée donne accès à l'état OpenTofu. Elle **interdit aussi de lire les
-données des autres équipes** : paramètres SSM hors `/apex`, objets S3, secrets, tables DynamoDB,
-journaux, configuration des autres fonctions Lambda.
+#### 3c. `apex-tofu-apply` (compte tooling)
 
-#### 3b. `apex-tofu-apply` (compte tooling)
+Rôle d'écriture, utilisé uniquement par l'`apply` manuel. Ses droits sont répartis en trois
+politiques, parce qu'une seule dépasserait la taille permise par IAM.
 
-Rôle d'écriture, utilisé uniquement par l'`apply` manuel.
+1. Créer trois politiques (**IAM**, **Policies**, **Create policy**, onglet **JSON**), avec exactement ces noms :
 
-1. **Create role**, puis **Custom trust policy**. Coller [`tooling-oidc-trust-apply.json`](../infra/bootstrap/tooling-oidc-trust-apply.json) : seul l'environnement GitHub `infra-apply` peut endosser ce rôle. **Next**.
-2. **Permissions** : cocher **`PowerUserAccess`**. **Next**.
-3. **Role name** : `apex-tofu-apply`. **Create role**.
-4. **Create inline policy**, onglet **JSON**. Coller [`tooling-apply-policy.json`](../infra/bootstrap/tooling-apply-policy.json). Nom `apex-tofu-apply`, **Create policy**.
+   | Policy name | Contenu à coller |
+   |---|---|
+   | `apex-tofu-apply-ec2` | [`tooling-apply-policy-ec2.json`](../infra/bootstrap/tooling-apply-policy-ec2.json) |
+   | `apex-tofu-apply-services` | [`tooling-apply-policy-services.json`](../infra/bootstrap/tooling-apply-policy-services.json) |
+   | `apex-tofu-apply-read` | [`tooling-apply-policy-read.json`](../infra/bootstrap/tooling-apply-policy-read.json) |
 
-Cette politique intégrée ajoute deux choses :
-- le droit de gérer **uniquement** les rôles IAM `apex-*` ;
-- des **interdictions explicites** de toucher aux ressources des autres équipes : instances,
-  volumes, VPC et IP sans l'étiquette `Project=apex`, fonctions Lambda, dépôts ECR, buckets et
-  paramètres SSM qui ne sont pas ceux d'Apex.
+2. **Roles**, **Create role**, puis **Custom trust policy**. Coller [`tooling-oidc-trust-apply.json`](../infra/bootstrap/tooling-oidc-trust-apply.json) : seul l'environnement GitHub `infra-apply` peut endosser ce rôle. **Next**.
+3. **Permissions** : filtrer sur `apex-tofu-apply` et cocher **uniquement** les trois politiques créées au point 1. **Next**.
+4. **Role name** : `apex-tofu-apply`. **Create role**.
 
-#### 3c. `apex-tofu-plan` (compte shared-services)
+Ce que ces politiques autorisent :
+- **EC2** : créer des ressources **seulement avec l'étiquette `Project=apex`**, et ne modifier ou supprimer que des ressources qui la portent déjà. Le rôle ne peut ni ajouter ni retirer l'étiquette `Project` d'une ressource existante : il ne peut donc pas « s'approprier » celle d'une autre équipe.
+- **IAM** : uniquement les rôles `apex-*`, toujours sous la limite `apex-boundary`. Les rôles `apex-tofu-*` et la limite elle-même sont hors d'atteinte, y compris pour ce rôle.
+- **Lambda, S3, ECR, journaux, SSM** : uniquement les fonctions `apex-*`, les buckets `apex-static-…` et `apex-host-config-…`, le dépôt `apex`, le secret `/apex/ORIGIN_VERIFY_SECRET` et le document `apex-deploy`. Les **secrets de l'application ne sont ni lisibles ni modifiables** par ce rôle.
+- **CloudFront** : créer la distribution et ses contrôles d'accès. Ensuite, ne modifier **que ceux d'Apex** : leurs identifiants sont reportés dans les politiques après le premier `apply` (étape 7).
+
+> Si un `apply` échoue sur `AccessDenied`, le message indique l'action et la ressource
+> refusées. Ajouter **précisément** cette action, limitée aux ressources d'Apex, dans la
+> politique concernée. Ne jamais rattacher une politique gérée large.
+
+#### 3d. `apex-tofu-plan` (compte shared-services)
 
 1. Console du compte **groupe-crit-sharedservices (288081704369)**, **IAM**, **Roles**, **Create role**, puis **Custom trust policy**. Coller [`shared-trust-plan.json`](../infra/bootstrap/shared-trust-plan.json). **Next**.
 2. Ne cocher **aucune** politique gérée. **Next**.
@@ -153,7 +180,7 @@ Cette politique intégrée ajoute deux choses :
 
 Ce rôle ne peut que lire les zones Route 53 et le pool Cognito `dev-crit-atlas`.
 
-#### 3d. `apex-tofu-apply` (compte shared-services)
+#### 3e. `apex-tofu-apply` (compte shared-services)
 
 1. **Create role**, puis **Custom trust policy**. Coller [`shared-trust-apply.json`](../infra/bootstrap/shared-trust-apply.json). **Next**, aucune politique gérée, **Next**.
 2. **Role name** : `apex-tofu-apply`. **Create role**.
@@ -209,7 +236,7 @@ doit aussi le connaître.
 
 | Environnement | Deployment branches | Utilisé par |
 |---|---|---|
-| `infra-apply` | **Selected branches** : `main` | `apply` OpenTofu |
+| `infra-apply` | **Selected branches** : `main`, avec **Required reviewers** (au moins une autre personne) | `apply` OpenTofu |
 | `production` | **Selected branches** : `main` | Déploiement de l'application |
 
 **Variables du dépôt** (Settings, Secrets and variables, Actions, onglet **Variables**,
@@ -238,15 +265,36 @@ seront renseignées après le premier `apply`, à l'étape 7.
 2. GitHub, onglet **Actions**, workflow **Infra (tofu)**, **Run workflow**, branche `main`, action **`apply`**.
 3. Relire le plan affiché dans le journal du job : il ne doit **créer** que des ressources (`apex…`), jamais en modifier ou en supprimer d'existantes. Comptez environ 10 à 15 minutes : la diffusion de CloudFront et de Lambda@Edge est lente.
 
-### Étape 7 : renseigner les variables de déploiement
+### Étape 7 : reporter les sorties de l'apply
 
-Le résumé du job `apply` affiche les sorties OpenTofu. Créer trois variables du dépôt :
+Le résumé du job `apply` affiche les sorties OpenTofu.
+
+**a. Variables du dépôt GitHub.** En créer trois :
 
 | Variable | Sortie OpenTofu |
 |---|---|
 | `APEX_DEPLOY_ROLE_ARN` | `github_deploy_role_arn` |
 | `APEX_INSTANCE_ID` | `instance_id` |
 | `APEX_ECR_REPOSITORY` | `ecr_repository_url` |
+
+**b. Restreindre CloudFront à la distribution d'Apex** (compte tooling, **IAM**). Ces
+deux politiques contiennent des identifiants factices de la forme `A_RENSEIGNER_APRES_LE_PREMIER_APPLY` :
+
+- la politique intégrée `apex-tofu-plan` du rôle `apex-tofu-plan` ;
+- la politique `apex-tofu-apply-services`.
+
+Pour chacune, ouvrir la politique, **Edit**, onglet **JSON**, puis remplacer :
+
+| Texte à remplacer | Par la sortie OpenTofu |
+|---|---|
+| `distribution/A_RENSEIGNER_APRES_LE_PREMIER_APPLY` | `distribution/` + `cloudfront_distribution_id` |
+| `origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_S3` | `origin-access-control/` + `cloudfront_oac_s3_id` |
+| `origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_WAKE` | `origin-access-control/` + `cloudfront_oac_wake_id` |
+
+Enregistrer. Faire ensuite la même modification dans les fichiers de
+[`infra/bootstrap/`](../infra/bootstrap), par une PR, pour que le dépôt reste fidèle à ce qui
+est en place. Tant que ce n'est pas fait, le `plan` ne peut pas relire la distribution, et
+l'`apply` ne peut pas la modifier : c'est voulu (échec fermé).
 
 ### Étape 8 : premier déploiement
 
@@ -269,7 +317,15 @@ l'équipe depuis la page **Membres**.
 ### Déployer
 
 Chaque merge sur `main` qui touche l'application déploie automatiquement. Les changements de
-`infra/` et de la documentation ne déclenchent pas de déploiement.
+`infra/`, de `deploy/` et de la documentation ne déclenchent pas de déploiement.
+
+**Fichiers de l'hôte (`deploy/` : compose, Caddyfile, scripts, unités systemd).** Ils
+s'exécutent en root sur l'instance. Ils ne sont donc **pas** livrés dans l'image Docker, que le
+rôle de déploiement peut pousser librement : l'`apply` OpenTofu les publie dans le bucket
+`apex-host-config-330328490458`, que ce rôle ne peut pas modifier. Une modification de
+`deploy/` s'applique en deux temps :
+1. `apply` OpenTofu ;
+2. déploiement (ou simple redémarrage de l'instance), qui relit le bucket.
 
 ### Revenir à une version précédente
 
@@ -298,6 +354,13 @@ cat /opt/apex/IMAGE_TAG                     # version déployée
 **EC2**, instance `apex`, **Instance state**, **Stop instance** ou **Start instance**. On peut
 aussi simplement attendre : l'instance s'arrête seule après 30 minutes sans visite, et
 redémarre seule à la visite suivante.
+
+### Volume de données absent
+
+Si le volume `apex-data` n'est pas monté, Docker ne démarre pas et Apex non plus. C'est voulu :
+PostgreSQL ne doit jamais créer une base vide sur le disque système. La page de réveil finit
+par afficher « Apex ne répond pas ». Vérifier dans **EC2**, **Volumes**, que `apex-data` est
+attaché à l'instance sur `/dev/sdf`, puis redémarrer l'instance.
 
 ### Sauvegardes et restauration
 
@@ -363,6 +426,12 @@ avec le simulateur de prix AWS.
 - **La page « Apex démarre… » remplace aussi les erreurs 502, 503 et 504 de l'application
   elle-même.** Si Apex plante alors que l'instance tourne, la page finit par afficher « Apex ne
   répond pas ». Consulter alors les journaux.
+- **Droits du rôle d'`apply`** : chaque action est limitée aux ressources d'Apex. Une
+  évolution de l'infra (nouveau type de ressource) peut donc demander d'ajouter une action
+  précise à une politique de l'étape 3.
+- **Client Cognito** : IAM ne permet pas de limiter le rôle `apex-tofu-apply` de shared-services
+  au seul client `apex-site`. Il pourrait techniquement modifier les autres clients du pool
+  `dev-crit-atlas` : c'est pourquoi l'`apply` exige `main` et un relecteur.
 - **Connexion SSO expirée** (8 heures) : un appel de l'application reçoit une erreur 401, et
   recharger la page suffit pour se reconnecter.
 - **Un seul serveur.** Une panne de l'instance ou de sa zone de disponibilité rend Apex
@@ -372,7 +441,7 @@ avec le simulateur de prix AWS.
 
 1. Retirer `prevent_destroy` du volume de données (si les données ne servent plus) et `disable_api_termination` de l'instance, puis lancer `tofu destroy` depuis un poste avec les deux profils SSO.
 2. Supprimer à la main ce qui a été créé dans les étapes 1 à 4 :
-   - les rôles `apex-tofu-*` dans les deux comptes ;
+   - les rôles `apex-tofu-*` dans les deux comptes, les politiques `apex-tofu-apply-*` et la limite `apex-boundary` ;
    - le bucket d'état ;
    - les paramètres `/apex/*` ;
    - le fournisseur OIDC GitHub, **seulement s'il ne sert à rien d'autre**.

@@ -1,26 +1,46 @@
 #!/usr/bin/env bash
-# /usr/local/bin/apex-deploy <tag> : deploie une version d'Apex sur l'instance.
+# /usr/local/bin/apex-deploy : lance une version d'Apex sur l'instance.
 #
-# Installe par le user-data de l'instance (infra/ec2.tf) et appele par le workflow
-# .github/workflows/deploy.yml via SSM Run Command (aucun acces SSH). Il :
-#   1. tire l'image <ECR>:<tag> ;
-#   2. en extrait le dossier deploy/ (compose, Caddyfile, systemd, scripts) ;
-#   3. lance deploy/install.sh de cette version.
-# Les fichiers de deploiement suivent donc toujours la version de l'application.
+#   apex-deploy <tag>   deploie l'image <ECR>:<tag> (appele par .github/workflows/deploy.yml
+#                       via le document SSM apex-deploy, sans SSH) ;
+#   apex-deploy --boot  relance la version deja deployee (appele par apex.service au
+#                       demarrage de l'instance).
+#
+# Installe par le user-data de l'instance (infra/ec2.tf). Les fichiers de deploiement
+# (compose, Caddyfile, install.sh, systemd) viennent du bucket S3 HOST_CONFIG_BUCKET, ecrit
+# UNIQUEMENT par l'apply OpenTofu (infra/host_config.tf), jamais de l'image Docker : le role
+# qui pousse les images ne peut donc pas faire executer de commande en root sur l'hote.
 set -euo pipefail
 
-TAG="${1:?usage: apex-deploy <tag de l image>}"
+# shellcheck disable=SC1091
+source /etc/apex/instance.env   # AWS_REGION, ECR_REPOSITORY_URL, HOST_CONFIG_BUCKET, ...
+
+if [ "${1:-}" = "--boot" ]; then
+  if [ ! -s /opt/apex/IMAGE_TAG ]; then
+    echo "Aucune version deployee pour l'instant : rien a lancer."
+    exit 0
+  fi
+  TAG="$(cat /opt/apex/IMAGE_TAG)"
+else
+  TAG="${1:?usage: apex-deploy <tag de l image> | --boot}"
+fi
 if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
   echo "Tag invalide : $TAG" >&2
   exit 2
 fi
-
-# shellcheck disable=SC1091
-source /etc/apex/instance.env   # AWS_REGION, ECR_REPOSITORY_URL, ...
 IMAGE="${ECR_REPOSITORY_URL}:${TAG}"
 
 exec 9>/run/apex-deploy.lock
 flock 9   # pas deux deploiements en meme temps, et pas d'arret automatique pendant un deploiement
+
+echo "==> Fichiers de deploiement (s3://${HOST_CONFIG_BUCKET}/deploy/)"
+rm -rf /opt/apex/deploy.new
+aws s3 cp --recursive --only-show-errors "s3://${HOST_CONFIG_BUCKET}/deploy/" /opt/apex/deploy.new/
+[ -f /opt/apex/deploy.new/install.sh ] || { echo "install.sh absent du bucket : lancer l'apply OpenTofu." >&2; exit 1; }
+rm -rf /opt/apex/deploy.old
+[ -d /opt/apex/deploy ] && mv /opt/apex/deploy /opt/apex/deploy.old
+mv /opt/apex/deploy.new /opt/apex/deploy
+chmod 0755 /opt/apex/deploy/*.sh
 
 echo "==> Connexion a ECR"
 aws ecr get-login-password --region "$AWS_REGION" \
@@ -28,16 +48,6 @@ aws ecr get-login-password --region "$AWS_REGION" \
 
 echo "==> Telechargement de $IMAGE"
 docker pull "$IMAGE"
-
-echo "==> Extraction des fichiers de deploiement"
-cid="$(docker create "$IMAGE")"
-trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-rm -rf /opt/apex/deploy.new
-docker cp "$cid:/app/deploy" /opt/apex/deploy.new
-rm -rf /opt/apex/deploy.old
-[ -d /opt/apex/deploy ] && mv /opt/apex/deploy /opt/apex/deploy.old
-mv /opt/apex/deploy.new /opt/apex/deploy
-chmod +x /opt/apex/deploy/*.sh
 
 echo "$TAG" > /opt/apex/IMAGE_TAG
 APEX_LOCK_HELD=1 /opt/apex/deploy/install.sh

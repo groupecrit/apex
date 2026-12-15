@@ -116,11 +116,30 @@ async function verifyIdToken(token) {
       claims.aud === CFG.clientId &&
       claims.token_use === 'id' &&
       typeof claims.exp === 'number' &&
-      claims.exp > now
+      claims.exp > now &&
+      fromAllowedProvider(claims)
     );
   } catch (_e) {
     return false;
   }
+}
+
+// Le jeton doit venir d'un fournisseur d'identite autorise (CritAD par defaut). Les comptes
+// federes portent la revendication "identities" ; un compte propre au pool n'en a pas et n'est
+// accepte que si "COGNITO" figure dans la liste. Double protection avec la configuration du
+// client Cognito (aucun flux d'authentification directe).
+function fromAllowedProvider(claims) {
+  const allowed = CFG.identityProviders;
+  let identities = claims.identities;
+  if (typeof identities === 'string') {
+    try {
+      identities = JSON.parse(identities);
+    } catch (_e) {
+      identities = null;
+    }
+  }
+  if (!Array.isArray(identities) || identities.length === 0) return allowed.includes('COGNITO');
+  return identities.some((i) => i && allowed.includes(i.providerName));
 }
 
 // --- Flux OAuth (code + PKCE) ------------------------------------------------------------------

@@ -34,7 +34,10 @@ resource "aws_cognito_user_pool_client" "apex" {
   callback_urls = [local.sso_callback_url]
   logout_urls   = ["https://${var.site_domain}/"]
 
-  explicit_auth_flows = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_SRP_AUTH"]
+  # Aucun flux d'authentification directe (SRP, mot de passe) : ce client ne delivre des jetons
+  # que par le flux OAuth (code + PKCE) de la Hosted UI, donc via CritAD. Sinon, un compte
+  # propre au pool pourrait obtenir un jeton Apex par InitiateAuth sans passer par le SSO.
+  explicit_auth_flows = ["ALLOW_REFRESH_TOKEN_AUTH"]
 
   prevent_user_existence_errors = "ENABLED"
 

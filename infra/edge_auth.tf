@@ -45,8 +45,9 @@ data "archive_file" "edge_auth" {
 }
 
 resource "aws_iam_role" "edge_auth" {
-  provider = aws.us_east_1
-  name     = "apex-edge-auth"
+  provider             = aws.us_east_1
+  name                 = "apex-edge-auth"
+  permissions_boundary = local.permissions_boundary_arn
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"

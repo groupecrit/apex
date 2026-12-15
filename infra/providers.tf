@@ -1,4 +1,9 @@
 locals {
+  # Limite de permissions creee a la main (docs/deploiement-aws.md, etape 3) : tout role cree
+  # par OpenTofu doit la porter, sinon le role d'apply n'a pas le droit de le creer. Elle
+  # plafonne ce que ces roles peuvent faire, quelles que soient leurs politiques.
+  permissions_boundary_arn = "arn:aws:iam::${var.tooling_account_id}:policy/apex-boundary"
+
   default_tags = {
     Project   = "apex"
     ManagedBy = "opentofu"

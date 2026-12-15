@@ -40,9 +40,6 @@ COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/node_modules/prisma ./node_modules/prisma
 COPY --from=build /app/node_modules/@prisma ./node_modules/@prisma
 COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
-# Fichiers de deploiement de l'instance (compose, Caddy, systemd) : livres avec l'image pour
-# que l'instance tourne toujours avec la version qui correspond au code deploye.
-COPY deploy ./deploy
 COPY docker/entrypoint.sh /usr/local/bin/apex-entrypoint
 
 USER apex

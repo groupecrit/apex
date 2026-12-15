@@ -72,7 +72,8 @@ data "archive_file" "wake" {
 }
 
 resource "aws_iam_role" "wake" {
-  name = "apex-wake"
+  name                 = "apex-wake"
+  permissions_boundary = local.permissions_boundary_arn
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"

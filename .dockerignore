@@ -11,3 +11,4 @@ docs
 *.log
 .DS_Store
 tsconfig.tsbuildinfo
+deploy

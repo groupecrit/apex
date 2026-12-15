@@ -9,6 +9,8 @@ name: Deploy
 #      il applique les migrations et attend la sonde de sante.
 #
 # L'instance se rendort seule apres 30 minutes sans visite.
+# Les fichiers de deploy/ (compose, Caddy, scripts) ne viennent PAS de l'image : ils sont
+# publies par l'apply OpenTofu (infra/host_config.tf). Ce role ne peut pas les modifier.
 # Retour arriere : Actions -> Deploy -> Run workflow, avec le SHA d'une version precedente.
 #
 # Identifiants : OIDC -> role apex-github-deploy (cree par infra/), endossable uniquement par
@@ -19,6 +21,7 @@ on:
     branches: [main]
     paths-ignore:
       - "infra/**"
+      - "deploy/**"
       - "docs/**"
       - "**/*.md"
       - ".github/workflows/infra.yml"

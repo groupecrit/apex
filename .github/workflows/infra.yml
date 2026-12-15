@@ -16,13 +16,13 @@ on:
   pull_request:
     paths:
       - "infra/**"
-      - "deploy/host/**"
+      - "deploy/**"
       - ".github/workflows/infra.yml"
   push:
     branches: [main]
     paths:
       - "infra/**"
-      - "deploy/host/**"
+      - "deploy/**"
       - ".github/workflows/infra.yml"
   workflow_dispatch:
     inputs:

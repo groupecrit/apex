@@ -6,7 +6,8 @@ data "aws_ssm_parameter" "al2023" {
 }
 
 resource "aws_iam_role" "instance" {
-  name = "apex-instance"
+  name                 = "apex-instance"
+  permissions_boundary = local.permissions_boundary_arn
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -48,6 +49,13 @@ resource "aws_iam_role_policy" "instance" {
         Resource = aws_ecr_repository.apex.arn
       },
       {
+        # Fichiers de deploiement publies par l'apply (host_config.tf) : lecture seule.
+        Sid      = "ReadHostConfig"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:ListBucket"]
+        Resource = [aws_s3_bucket.host_config.arn, "${aws_s3_bucket.host_config.arn}/*"]
+      },
+      {
         # Secrets d'Apex uniquement (/apex/*). Ils sont chiffres avec la cle geree par AWS
         # aws/ssm, utilisable via SSM sans droit KMS supplementaire.
         Sid    = "ReadApexSecrets"
@@ -57,6 +65,15 @@ resource "aws_iam_role_policy" "instance" {
           "arn:aws:ssm:${var.aws_region}:${var.tooling_account_id}:parameter${local.ssm_prefix}",
           "arn:aws:ssm:${var.aws_region}:${var.tooling_account_id}:parameter${local.ssm_prefix}/*",
         ]
+      },
+      {
+        Sid      = "DecryptApexSecretsViaSsm"
+        Effect   = "Allow"
+        Action   = "kms:Decrypt"
+        Resource = "*"
+        Condition = {
+          StringEquals = { "kms:ViaService" = "ssm.${var.aws_region}.amazonaws.com" }
+        }
       },
     ]
   })
@@ -93,7 +110,7 @@ resource "aws_instance" "apex" {
     volume_size           = var.root_volume_gb
     encrypted             = true
     delete_on_termination = true
-    tags                  = { Name = "apex-root" }
+    tags                  = { Name = "apex-root", Project = "apex" }
   }
 
   user_data = templatefile("${path.module}/templates/user-data.sh.tftpl", {
@@ -103,6 +120,7 @@ resource "aws_instance" "apex" {
     public_url             = "https://${var.site_domain}"
     idle_minutes           = var.idle_minutes
     data_volume_id         = aws_ebs_volume.data.id
+    host_config_bucket     = aws_s3_bucket.host_config.id
     docker_compose_version = var.docker_compose_version
     apex_deploy_script     = file("${path.module}/../deploy/host/apex-deploy.sh")
   })

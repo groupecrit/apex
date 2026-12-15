@@ -2,21 +2,18 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "StateRead",
-      "Effect": "Allow",
-      "Action": ["s3:ListBucket"],
-      "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458"
-    },
-    {
       "Sid": "StateObjectRead",
       "Effect": "Allow",
-      "Action": ["s3:GetObject"],
+      "Action": "s3:GetObject",
       "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/*"
     },
     {
       "Sid": "StateLockFile",
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
       "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/terraform.tfstate.tflock"
     },
     {
@@ -26,50 +23,171 @@
       "Resource": "arn:aws:iam::288081704369:role/apex-tofu-plan"
     },
     {
-      "Sid": "NoDataOfOtherTeamsSsm",
-      "Effect": "Deny",
-      "Action": ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"],
-      "NotResource": [
-        "arn:aws:ssm:eu-west-3:330328490458:parameter/apex",
-        "arn:aws:ssm:eu-west-3:330328490458:parameter/apex/*",
+      "Sid": "StateList",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458"
+    },
+    {
+      "Sid": "Ec2Describe",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:Describe*",
+        "ec2:GetManagedPrefixListEntries"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "IamRead",
+      "Effect": "Allow",
+      "Action": [
+        "iam:Get*",
+        "iam:List*"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LambdaReadApex",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:Get*",
+        "lambda:List*"
+      ],
+      "Resource": [
+        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*",
+        "arn:aws:lambda:us-east-1:330328490458:function:apex-*",
+        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*:*",
+        "arn:aws:lambda:us-east-1:330328490458:function:apex-*:*"
+      ]
+    },
+    {
+      "Sid": "S3ReadApexBuckets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:Get*",
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::apex-static-330328490458",
+        "arn:aws:s3:::apex-host-config-330328490458",
+        "arn:aws:s3:::apex-static-330328490458/*",
+        "arn:aws:s3:::apex-host-config-330328490458/*"
+      ]
+    },
+    {
+      "Sid": "EcrReadApex",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:Describe*",
+        "ecr:Get*",
+        "ecr:List*"
+      ],
+      "Resource": "arn:aws:ecr:eu-west-3:330328490458:repository/apex"
+    },
+    {
+      "Sid": "SsmReadOriginSecretAndPublicAmi",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter",
+        "ssm:GetParameters"
+      ],
+      "Resource": [
+        "arn:aws:ssm:eu-west-3:330328490458:parameter/apex/ORIGIN_VERIFY_SECRET",
         "arn:aws:ssm:eu-west-3::parameter/aws/service/*"
       ]
     },
     {
-      "Sid": "NoDataOfOtherTeamsS3",
-      "Effect": "Deny",
-      "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-      "NotResource": [
-        "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/*",
-        "arn:aws:s3:::apex-static-330328490458/*"
-      ]
-    },
-    {
-      "Sid": "NoLambdaConfigOfOtherTeams",
-      "Effect": "Deny",
-      "Action": ["lambda:GetFunction", "lambda:GetFunctionConfiguration"],
-      "NotResource": [
-        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*",
-        "arn:aws:lambda:us-east-1:330328490458:function:apex-*"
-      ]
-    },
-    {
-      "Sid": "NoOtherDataReads",
-      "Effect": "Deny",
+      "Sid": "SsmMetadata",
+      "Effect": "Allow",
       "Action": [
-        "secretsmanager:GetSecretValue",
-        "dynamodb:GetItem",
-        "dynamodb:BatchGetItem",
-        "dynamodb:Query",
-        "dynamodb:Scan",
-        "logs:GetLogEvents",
-        "logs:FilterLogEvents",
-        "ec2:GetPasswordData",
-        "sqs:ReceiveMessage",
-        "kinesis:GetRecords",
-        "athena:GetQueryResults",
-        "rds:DownloadDBLogFilePortion"
+        "ssm:DescribeParameters",
+        "ssm:ListTagsForResource"
       ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "SsmReadDeployDocument",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetDocument",
+        "ssm:DescribeDocument",
+        "ssm:DescribeDocumentPermission"
+      ],
+      "Resource": "arn:aws:ssm:eu-west-3:330328490458:document/apex-deploy"
+    },
+    {
+      "Sid": "KmsViaSsm",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "ssm.eu-west-3.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "AcmRead",
+      "Effect": "Allow",
+      "Action": [
+        "acm:DescribeCertificate",
+        "acm:ListCertificates",
+        "acm:ListTagsForCertificate",
+        "acm:GetCertificate"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontManagedPolicies",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:ListCachePolicies",
+        "cloudfront:GetCachePolicy",
+        "cloudfront:ListOriginRequestPolicies",
+        "cloudfront:GetOriginRequestPolicy",
+        "cloudfront:ListOriginAccessControls"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontReadApex",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+        "cloudfront:GetOriginAccessControl",
+        "cloudfront:GetOriginAccessControlConfig",
+        "cloudfront:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cloudfront::330328490458:distribution/A_RENSEIGNER_APRES_LE_PREMIER_APPLY",
+        "arn:aws:cloudfront::330328490458:origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_S3",
+        "arn:aws:cloudfront::330328490458:origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_WAKE"
+      ]
+    },
+    {
+      "Sid": "DlmRead",
+      "Effect": "Allow",
+      "Action": [
+        "dlm:Get*",
+        "dlm:ListTagsForResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LogsReadApex",
+      "Effect": "Allow",
+      "Action": [
+        "logs:DescribeLogGroups",
+        "logs:ListTagsForResource",
+        "logs:ListTagsLogGroup"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "WhoAmI",
+      "Effect": "Allow",
+      "Action": "sts:GetCallerIdentity",
       "Resource": "*"
     }
   ]

@@ -3,7 +3,8 @@
 # parfaitement coherent. Restauration : docs/deploiement-aws.md, "Restaurer une sauvegarde".
 
 resource "aws_iam_role" "dlm" {
-  name = "apex-dlm"
+  name                 = "apex-dlm"
+  permissions_boundary = local.permissions_boundary_arn
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"

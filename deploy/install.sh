@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Lance (ou relance) Apex sur l'instance avec la version inscrite dans /opt/apex/IMAGE_TAG.
 #
-# Appele par apex-deploy apres un deploiement, et par apex.service a chaque demarrage de
-# l'instance (les secrets sont relus a chaque fois : un secret change dans SSM est pris en
-# compte au demarrage suivant). Idempotent.
+# Appele par apex-deploy (deploiement, et demarrage de l'instance via apex.service) : les
+# secrets sont relus a chaque fois, un secret change dans SSM est donc pris en compte au
+# demarrage suivant. Idempotent. Ce fichier est publie dans le bucket de configuration de
+# l'hote par l'apply OpenTofu (infra/host_config.tf), jamais par l'image Docker.
 set -euo pipefail
 
 DIR=/opt/apex/deploy
@@ -20,6 +21,13 @@ if [ ! -s /opt/apex/IMAGE_TAG ]; then
   exit 0
 fi
 TAG="$(cat /opt/apex/IMAGE_TAG)"
+
+# Le volume EBS de donnees doit etre monte : sinon PostgreSQL initialiserait une base vide
+# sur le disque systeme. Le fichier temoin est cree sur le volume a son formatage (user-data).
+if ! mountpoint -q /opt/apex/data || [ ! -f /opt/apex/data/.apex-data-volume ]; then
+  echo "Volume de donnees non monte sur /opt/apex/data : Apex n'est pas demarre." >&2
+  exit 1
+fi
 
 echo "==> Lecture des secrets dans SSM ($SSM_PREFIX)"
 umask 077
@@ -89,8 +97,14 @@ if ! docker image inspect "${ECR_REPOSITORY_URL}:${TAG}" >/dev/null 2>&1; then
   aws ecr get-login-password --region "$AWS_REGION" \
     | docker login --username AWS --password-stdin "${ECR_REPOSITORY_URL%%/*}"
 fi
-docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" \
-  --env-file /opt/apex/env/compose.env up -d --remove-orphans
+compose() {
+  docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" \
+    --env-file /opt/apex/env/compose.env "$@"
+}
+compose up -d --remove-orphans
+# Le Caddyfile est monte comme fichier : apres le remplacement du dossier deploy/, le conteneur
+# garderait l'ancien. On le recree pour appliquer la configuration de cette version.
+compose up -d --no-deps --force-recreate caddy
 
 echo "==> Attente de la sonde de sante"
 for _ in $(seq 1 60); do
@@ -105,6 +119,5 @@ for _ in $(seq 1 60); do
 done
 
 echo "Apex ne repond pas apres 5 minutes. Derniers journaux :" >&2
-docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" \
-  --env-file /opt/apex/env/compose.env logs --tail 80 app >&2 || true
+compose logs --tail 80 app >&2 || true
 exit 1

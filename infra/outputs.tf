@@ -27,3 +27,17 @@ output "ssm_deploy_document" {
 output "data_volume_id" {
   value = aws_ebs_volume.data.id
 }
+
+# A reporter dans les politiques des roles apex-tofu-plan et apex-tofu-apply apres le premier
+# apply (docs/deploiement-aws.md, etape 7) : seuls ces identifiants peuvent etre modifies.
+output "cloudfront_distribution_id" {
+  value = aws_cloudfront_distribution.apex.id
+}
+
+output "cloudfront_oac_s3_id" {
+  value = aws_cloudfront_origin_access_control.s3.id
+}
+
+output "cloudfront_oac_wake_id" {
+  value = aws_cloudfront_origin_access_control.wake.id
+}

@@ -1,0 +1,259 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StateObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::apex-tooling-tfstate-330328490458/apex/*"
+    },
+    {
+      "Sid": "HopToSharedServicesApplyRole",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::288081704369:role/apex-tofu-apply"
+    },
+    {
+      "Sid": "IamCreateOrChangeApexRolesUnderBoundary",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::330328490458:role/apex-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::330328490458:policy/apex-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "IamManageApexRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:UpdateRole",
+        "iam:UpdateRoleDescription",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:CreateInstanceProfile",
+        "iam:DeleteInstanceProfile",
+        "iam:AddRoleToInstanceProfile",
+        "iam:RemoveRoleFromInstanceProfile",
+        "iam:TagInstanceProfile",
+        "iam:UntagInstanceProfile"
+      ],
+      "Resource": [
+        "arn:aws:iam::330328490458:role/apex-*",
+        "arn:aws:iam::330328490458:instance-profile/apex-*"
+      ]
+    },
+    {
+      "Sid": "IamPassApexRoles",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::330328490458:role/apex-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": [
+            "ec2.amazonaws.com",
+            "lambda.amazonaws.com",
+            "dlm.amazonaws.com"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "IamEdgeServiceLinkedRoles",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": [
+            "replicator.lambda.amazonaws.com",
+            "logger.cloudfront.amazonaws.com"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyTouchingBootstrapRoles",
+      "Effect": "Deny",
+      "Action": "iam:*",
+      "Resource": "arn:aws:iam::330328490458:role/apex-tofu-*"
+    },
+    {
+      "Sid": "DenyBoundaryChanges",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
+        "iam:CreatePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:DeletePolicyVersion",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LambdaApex",
+      "Effect": "Allow",
+      "Action": "lambda:*",
+      "Resource": [
+        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*",
+        "arn:aws:lambda:us-east-1:330328490458:function:apex-*",
+        "arn:aws:lambda:eu-west-3:330328490458:function:apex-*:*",
+        "arn:aws:lambda:us-east-1:330328490458:function:apex-*:*"
+      ]
+    },
+    {
+      "Sid": "LogsApex",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:DeleteLogGroup",
+        "logs:PutRetentionPolicy",
+        "logs:DeleteRetentionPolicy",
+        "logs:TagResource",
+        "logs:UntagResource",
+        "logs:TagLogGroup",
+        "logs:UntagLogGroup"
+      ],
+      "Resource": [
+        "arn:aws:logs:eu-west-3:330328490458:log-group:/aws/lambda/apex-*",
+        "arn:aws:logs:eu-west-3:330328490458:log-group:/aws/lambda/apex-*:*"
+      ]
+    },
+    {
+      "Sid": "S3ApexBuckets",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::apex-static-330328490458",
+        "arn:aws:s3:::apex-host-config-330328490458",
+        "arn:aws:s3:::apex-static-330328490458/*",
+        "arn:aws:s3:::apex-host-config-330328490458/*"
+      ]
+    },
+    {
+      "Sid": "EcrApex",
+      "Effect": "Allow",
+      "Action": "ecr:*",
+      "Resource": "arn:aws:ecr:eu-west-3:330328490458:repository/apex"
+    },
+    {
+      "Sid": "SsmOriginSecret",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:PutParameter",
+        "ssm:DeleteParameter",
+        "ssm:AddTagsToResource",
+        "ssm:RemoveTagsFromResource"
+      ],
+      "Resource": "arn:aws:ssm:eu-west-3:330328490458:parameter/apex/ORIGIN_VERIFY_SECRET"
+    },
+    {
+      "Sid": "SsmDeployDocument",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:CreateDocument",
+        "ssm:UpdateDocument",
+        "ssm:UpdateDocumentDefaultVersion",
+        "ssm:DeleteDocument",
+        "ssm:AddTagsToResource",
+        "ssm:RemoveTagsFromResource"
+      ],
+      "Resource": "arn:aws:ssm:eu-west-3:330328490458:document/apex-deploy"
+    },
+    {
+      "Sid": "AcmRequestTagged",
+      "Effect": "Allow",
+      "Action": "acm:RequestCertificate",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "apex"
+        }
+      }
+    },
+    {
+      "Sid": "AcmManageApex",
+      "Effect": "Allow",
+      "Action": [
+        "acm:DeleteCertificate",
+        "acm:AddTagsToCertificate",
+        "acm:RemoveTagsFromCertificate"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "apex"
+        }
+      }
+    },
+    {
+      "Sid": "CloudFrontCreate",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:CreateDistribution",
+        "cloudfront:CreateDistributionWithTags",
+        "cloudfront:CreateOriginAccessControl"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontChangeApexOnly",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:UpdateDistribution",
+        "cloudfront:DeleteDistribution",
+        "cloudfront:TagResource",
+        "cloudfront:UntagResource",
+        "cloudfront:UpdateOriginAccessControl",
+        "cloudfront:DeleteOriginAccessControl"
+      ],
+      "Resource": [
+        "arn:aws:cloudfront::330328490458:distribution/A_RENSEIGNER_APRES_LE_PREMIER_APPLY",
+        "arn:aws:cloudfront::330328490458:origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_S3",
+        "arn:aws:cloudfront::330328490458:origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_WAKE"
+      ]
+    },
+    {
+      "Sid": "DlmCreateTagged",
+      "Effect": "Allow",
+      "Action": "dlm:CreateLifecyclePolicy",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "apex"
+        }
+      }
+    },
+    {
+      "Sid": "DlmManageApex",
+      "Effect": "Allow",
+      "Action": [
+        "dlm:UpdateLifecyclePolicy",
+        "dlm:DeleteLifecyclePolicy",
+        "dlm:TagResource",
+        "dlm:UntagResource"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "apex"
+        }
+      }
+    }
+  ]
+}
