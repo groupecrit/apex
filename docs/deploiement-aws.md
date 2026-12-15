@@ -291,6 +291,11 @@ Pour chacune, ouvrir la politique, **Edit**, onglet **JSON**, puis remplacer :
 | `origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_S3` | `origin-access-control/` + `cloudfront_oac_s3_id` |
 | `origin-access-control/A_RENSEIGNER_APRES_LE_PREMIER_APPLY_WAKE` | `origin-access-control/` + `cloudfront_oac_wake_id` |
 
+Dans `apex-tofu-apply-services`, **supprimer aussi** toute la déclaration
+`CloudFrontTagOnCreateBootstrap`. Elle ne sert qu'au premier `apply` : la création d'une
+distribution étiquetée exige ce droit avant que son identifiant n'existe. Ensuite,
+`CloudFrontChangeApexOnly` suffit.
+
 Enregistrer. Faire ensuite la même modification dans les fichiers de
 [`infra/bootstrap/`](../infra/bootstrap), par une PR, pour que le dépôt reste fidèle à ce qui
 est en place. Tant que ce n'est pas fait, le `plan` ne peut pas relire la distribution, et
@@ -319,6 +324,15 @@ l'équipe depuis la page **Membres**.
 Chaque merge sur `main` qui touche l'application déploie automatiquement. Les changements de
 `infra/`, de `deploy/` et de la documentation ne déclenchent pas de déploiement.
 
+**Déroulement d'un déploiement sur l'instance**, conçu pour ne jamais casser la version en
+service :
+1. les migrations Prisma de la nouvelle version tournent dans un conteneur jetable, **avant**
+   de toucher à l'application en service. Si elles échouent, le déploiement s'arrête et
+   l'ancienne version continue de tourner ;
+2. l'application est remplacée, puis la sonde de santé est interrogée pendant 5 minutes ;
+3. si la nouvelle version ne répond pas, l'instance **revient seule à la version
+   précédente** et le workflow échoue.
+
 **Fichiers de l'hôte (`deploy/` : compose, Caddyfile, scripts, unités systemd).** Ils
 s'exécutent en root sur l'instance. Ils ne sont donc **pas** livrés dans l'image Docker, que le
 rôle de déploiement peut pousser librement : l'`apply` OpenTofu les publie dans le bucket
@@ -332,7 +346,8 @@ rôle de déploiement peut pousser librement : l'`apply` OpenTofu les publie dan
 **Actions**, **Deploy**, **Run workflow**, puis saisir dans *tag* le SHA complet du commit à
 remettre en ligne (une des 15 dernières images conservées dans ECR).
 
-⚠️ Les migrations Prisma ne sont pas annulées. Revenir avant une migration qui a supprimé ou
+⚠️ Les migrations Prisma ne sont pas annulées, ni par ce retour arrière ni par le retour
+automatique après un échec. Revenir avant une migration qui a supprimé ou
 renommé une colonne demande une restauration de sauvegarde.
 
 ### Consulter les journaux ou ouvrir un terminal sur l'instance
@@ -366,6 +381,13 @@ attaché à l'instance sur `/dev/sdf`, puis redémarrer l'instance.
 
 Un snapshot du volume `apex-data` est pris chaque jour à 02:00 UTC et conservé 7 jours
 (**EC2**, **Snapshots**, étiquette `SnapshotCreator = apex-dlm`).
+
+**À vérifier le lendemain du premier `apply`** : un snapshot existe et porte l'étiquette
+`Project = apex`, et la politique DLM est à l'état `ENABLED`, pas `ERROR`
+(**EC2**, **Lifecycle Manager**). La limite de permissions n'autorise l'étiquetage d'un
+snapshot qu'au moment de sa création. Si DLM échouait sur `ec2:CreateTags`, il faudrait
+autoriser l'étiquetage des snapshots dont la source est le volume `apex-data`
+(condition `ec2:ParentVolume`).
 
 Pour restaurer :
 1. Arrêter l'instance.

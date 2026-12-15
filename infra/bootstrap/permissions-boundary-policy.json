@@ -130,25 +130,16 @@
       "Resource": "*"
     },
     {
-      "Sid": "DlmCreateSnapshots",
+      "Sid": "DlmSnapshotFromApexOnly",
       "Effect": "Allow",
       "Action": [
         "ec2:CreateSnapshot",
         "ec2:CreateSnapshots"
       ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "DlmManageApexSnapshotsOnly",
-      "Effect": "Allow",
-      "Action": [
-        "ec2:DeleteSnapshot",
-        "ec2:ModifySnapshotAttribute",
-        "ec2:EnableFastSnapshotRestores",
-        "ec2:DisableFastSnapshotRestores",
-        "ec2:CopySnapshot"
+      "Resource": [
+        "arn:aws:ec2:eu-west-3:330328490458:volume/*",
+        "arn:aws:ec2:eu-west-3:330328490458:instance/*"
       ],
-      "Resource": "arn:aws:ec2:eu-west-3::snapshot/*",
       "Condition": {
         "StringEquals": {
           "aws:ResourceTag/Project": "apex"
@@ -156,10 +147,38 @@
       }
     },
     {
-      "Sid": "DlmSnapshotTags",
+      "Sid": "DlmNewSnapshot",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateSnapshot",
+        "ec2:CreateSnapshots"
+      ],
+      "Resource": "arn:aws:ec2:eu-west-3::snapshot/*"
+    },
+    {
+      "Sid": "DlmSnapshotTagsOnCreateOnly",
       "Effect": "Allow",
       "Action": "ec2:CreateTags",
-      "Resource": "arn:aws:ec2:eu-west-3::snapshot/*"
+      "Resource": "arn:aws:ec2:eu-west-3::snapshot/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": [
+            "CreateSnapshot",
+            "CreateSnapshots"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DlmDeleteApexSnapshotsOnly",
+      "Effect": "Allow",
+      "Action": "ec2:DeleteSnapshot",
+      "Resource": "arn:aws:ec2:eu-west-3::snapshot/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "apex"
+        }
+      }
     },
     {
       "Sid": "DlmEvents",

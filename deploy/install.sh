@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
-# Lance (ou relance) Apex sur l'instance avec la version inscrite dans /opt/apex/IMAGE_TAG.
+# Lance (ou relance) Apex sur l'instance.
+#
+#   APEX_TARGET_TAG=<tag> install.sh   deploie cette version (appele par apex-deploy <tag>) ;
+#   install.sh                         relance la version en service, inscrite dans
+#                                      /opt/apex/IMAGE_TAG (demarrage de l'instance).
+#
+# Ordre d'un deploiement, pour ne jamais casser la version en service :
+#   1. migrations Prisma dans un conteneur jetable, AVANT de toucher a l'application en
+#      service : si elles echouent, l'ancienne version continue de tourner ;
+#   2. remplacement de l'application, puis sonde de sante ;
+#   3. si la nouvelle version ne repond pas, retour automatique a la version precedente
+#      (IMAGE_TAG n'est mis a jour qu'apres un succes).
 #
 # Appele par apex-deploy (deploiement, et demarrage de l'instance via apex.service) : les
 # secrets sont relus a chaque fois, un secret change dans SSM est donc pris en compte au
@@ -16,11 +27,13 @@ if [ "${APEX_LOCK_HELD:-0}" != "1" ]; then
   flock 9
 fi
 
-if [ ! -s /opt/apex/IMAGE_TAG ]; then
+PREV_TAG=""
+[ -s /opt/apex/IMAGE_TAG ] && PREV_TAG="$(cat /opt/apex/IMAGE_TAG)"
+TAG="${APEX_TARGET_TAG:-$PREV_TAG}"
+if [ -z "$TAG" ]; then
   echo "Aucune version deployee pour l'instant (/opt/apex/IMAGE_TAG absent) : rien a lancer."
   exit 0
 fi
-TAG="$(cat /opt/apex/IMAGE_TAG)"
 
 # Le volume EBS de donnees doit etre monte : sinon PostgreSQL initialiserait une base vide
 # sur le disque systeme. Le fichier temoin est cree sur le volume a son formatage (user-data).
@@ -83,8 +96,8 @@ ORIGIN_VERIFY_SECRET="$(param ORIGIN_VERIFY_SECRET)"
 } > /opt/apex/env/app.env
 
 echo "ORIGIN_VERIFY_SECRET=${ORIGIN_VERIFY_SECRET}" > /opt/apex/env/caddy.env
-echo "APEX_IMAGE=${ECR_REPOSITORY_URL}:${TAG}" > /opt/apex/env/compose.env
 umask 022
+use_version() { echo "APEX_IMAGE=${ECR_REPOSITORY_URL}:$1" > /opt/apex/env/compose.env; }
 
 echo "==> Installation des services systemd"
 install -m 0644 "$DIR"/systemd/*.service "$DIR"/systemd/*.timer /etc/systemd/system/
@@ -92,7 +105,6 @@ systemctl daemon-reload
 systemctl enable apex.service apex-idle-stop.timer >/dev/null
 systemctl start apex-idle-stop.timer
 
-echo "==> Demarrage des conteneurs (version $TAG)"
 if ! docker image inspect "${ECR_REPOSITORY_URL}:${TAG}" >/dev/null 2>&1; then
   aws ecr get-login-password --region "$AWS_REGION" \
     | docker login --username AWS --password-stdin "${ECR_REPOSITORY_URL%%/*}"
@@ -101,23 +113,54 @@ compose() {
   docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" \
     --env-file /opt/apex/env/compose.env "$@"
 }
+healthy() {
+  for _ in $(seq 1 60); do
+    curl -fsS --max-time 3 http://127.0.0.1:3000/api/health >/dev/null && return 0
+    sleep 5
+  done
+  return 1
+}
+restore_previous() {
+  if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$TAG" ]; then
+    echo "==> Retour a la version precedente ($PREV_TAG)" >&2
+    use_version "$PREV_TAG"
+    compose up -d --no-deps app
+    if healthy; then echo "La version $PREV_TAG est de nouveau en service." >&2
+    else echo "La version $PREV_TAG ne repond pas non plus : voir les journaux." >&2; fi
+  else
+    use_version "${PREV_TAG:-$TAG}"
+  fi
+}
+
+echo "==> Base de donnees"
+use_version "$TAG"
+compose up -d --wait db
+
+echo "==> Migrations Prisma (version $TAG), avant de remplacer l'application en service"
+# L'entrypoint de l'image applique "migrate deploy" puis lance la commande ("true").
+if ! compose run --rm --no-deps -T app true; then
+  echo "Migrations en echec : la version en service n'a pas ete touchee." >&2
+  use_version "${PREV_TAG:-$TAG}"
+  exit 1
+fi
+
+echo "==> Demarrage des conteneurs (version $TAG)"
 compose up -d --remove-orphans
 # Le Caddyfile est monte comme fichier : apres le remplacement du dossier deploy/, le conteneur
 # garderait l'ancien. On le recree pour appliquer la configuration de cette version.
 compose up -d --no-deps --force-recreate caddy
 
 echo "==> Attente de la sonde de sante"
-for _ in $(seq 1 60); do
-  if curl -fsS --max-time 3 http://127.0.0.1:3000/api/health >/dev/null; then
-    echo "Apex repond (version $TAG)."
-    # Un deploiement compte comme une activite : le compteur d'inactivite repart de zero.
-    touch /opt/apex/logs/activity
-    docker image prune -af --filter "until=168h" >/dev/null || true
-    exit 0
-  fi
-  sleep 5
-done
+if healthy; then
+  echo "$TAG" > /opt/apex/IMAGE_TAG
+  echo "Apex repond (version $TAG)."
+  # Un deploiement compte comme une activite : le compteur d'inactivite repart de zero.
+  touch /opt/apex/logs/activity
+  docker image prune -af --filter "until=168h" >/dev/null || true
+  exit 0
+fi
 
-echo "Apex ne repond pas apres 5 minutes. Derniers journaux :" >&2
+echo "La version $TAG ne repond pas apres 5 minutes. Derniers journaux :" >&2
 compose logs --tail 80 app >&2 || true
+restore_previous
 exit 1

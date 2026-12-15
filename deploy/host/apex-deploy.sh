@@ -49,5 +49,5 @@ aws ecr get-login-password --region "$AWS_REGION" \
 echo "==> Telechargement de $IMAGE"
 docker pull "$IMAGE"
 
-echo "$TAG" > /opt/apex/IMAGE_TAG
-APEX_LOCK_HELD=1 /opt/apex/deploy/install.sh
+# IMAGE_TAG (version en service) n'est mis a jour par install.sh qu'apres un deploiement reussi.
+APEX_LOCK_HELD=1 APEX_TARGET_TAG="$TAG" /opt/apex/deploy/install.sh

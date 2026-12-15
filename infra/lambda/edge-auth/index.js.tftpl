@@ -35,9 +35,9 @@ exports.handler = async (event) => {
 
   if (req.uri === CFG.signoutPath) return signoutResponse();
 
-  if (req.uri === CFG.callbackPath && new URLSearchParams(req.querystring || '').get('code')) {
-    return handleCallback(req);
-  }
+  // Tout appel au callback est traite ici, y compris un refus du SSO (?error=access_denied)
+  // ou un appel incomplet : jamais de nouvelle redirection vers la connexion, qui bouclerait.
+  if (req.uri === CFG.callbackPath) return handleCallback(req);
 
   const idToken = readCookie(req, ID_COOKIE);
   if (idToken && (await verifyIdToken(idToken))) {
@@ -170,7 +170,19 @@ function loginRedirect(req) {
 }
 
 async function handleCallback(req) {
-  const params = new URLSearchParams(req.querystring);
+  const params = new URLSearchParams(req.querystring || '');
+  const error = params.get('error');
+  if (error) {
+    // Message fixe selon le code : le texte libre renvoye par le fournisseur n'est pas affiche.
+    const message =
+      error === 'access_denied'
+        ? "Connexion refusee par le SSO CRIT : ton compte n'a pas acces a Apex."
+        : 'La connexion SSO a echoue (' + error.replace(/[^a-z_]/gi, '').slice(0, 40) + '). Reessaie dans un instant.';
+    return plainResponse('403', 'Forbidden', message, [
+      cookie(STATE_COOKIE, '', { maxAge: 0 }),
+      cookie(PKCE_COOKIE, '', { maxAge: 0 }),
+    ]);
+  }
   const code = params.get('code');
   const state = params.get('state');
   if (!code || !state) return plainResponse('400', 'Bad Request', 'Requete de connexion incomplete.');
@@ -315,14 +327,11 @@ function redirect(location, cookies) {
   };
 }
 
-function plainResponse(status, description, message) {
-  return {
-    status,
-    statusDescription: description,
-    headers: {
-      'content-type': [{ key: 'Content-Type', value: 'text/plain; charset=utf-8' }],
-      'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
-    },
-    body: message,
+function plainResponse(status, description, message, cookies) {
+  const headers = {
+    'content-type': [{ key: 'Content-Type', value: 'text/plain; charset=utf-8' }],
+    'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
   };
+  if (cookies && cookies.length) headers['set-cookie'] = cookies;
+  return { status, statusDescription: description, headers, body: message };
 }

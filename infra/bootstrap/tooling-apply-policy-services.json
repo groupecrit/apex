@@ -212,6 +212,17 @@
       "Resource": "*"
     },
     {
+      "Sid": "CloudFrontTagOnCreateBootstrap",
+      "Effect": "Allow",
+      "Action": "cloudfront:TagResource",
+      "Resource": "arn:aws:cloudfront::330328490458:distribution/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "apex"
+        }
+      }
+    },
+    {
       "Sid": "CloudFrontChangeApexOnly",
       "Effect": "Allow",
       "Action": [
