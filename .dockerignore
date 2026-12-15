@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+.next
+.env
+.env.*
+!.env.example
+postgres-data
+infra
+docs
+*.log
+.DS_Store
+tsconfig.tsbuildinfo
+deploy

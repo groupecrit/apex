@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Route53ReadCritAtlasZone",
+      "Effect": "Allow",
+      "Action": [
+        "route53:GetHostedZone",
+        "route53:ListResourceRecordSets",
+        "route53:ListTagsForResource",
+        "route53:GetChange"
+      ],
+      "Resource": ["arn:aws:route53:::hostedzone/*", "arn:aws:route53:::change/*"]
+    },
+    {
+      "Sid": "Route53FindZone",
+      "Effect": "Allow",
+      "Action": ["route53:ListHostedZones", "route53:ListHostedZonesByName"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CognitoReadSharedPool",
+      "Effect": "Allow",
+      "Action": ["cognito-idp:DescribeUserPool", "cognito-idp:DescribeUserPoolClient", "cognito-idp:GetUserPoolMfaConfig"],
+      "Resource": "arn:aws:cognito-idp:eu-west-3:288081704369:userpool/eu-west-3_XicSqA0U0"
+    }
+  ]
+}

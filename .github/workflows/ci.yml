@@ -1,0 +1,71 @@
+name: CI
+
+# Verifications de chaque pull request. Sur main, ces memes controles sont lances par
+# deploy.yml (workflow_call) avant tout deploiement : rien n'est deploye sans les avoir passes.
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  app:
+    name: Typage, build et audit
+    runs-on: ubuntu-latest
+    env:
+      # Valeurs factices : seules la generation du client Prisma et le build en ont besoin,
+      # aucune base n'est contactee.
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Installation
+        run: npm ci --no-audit --no-fund
+
+      - name: Schema Prisma
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      - name: Typage
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build
+
+      - name: Audit des dependances (production, gravite haute et plus)
+        run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    name: Image Docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - name: Build de l'image (sans publication)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-scripts:
+    name: Scripts de deploiement
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: shellcheck
+        run: shellcheck deploy/*.sh deploy/host/*.sh docker/entrypoint.sh

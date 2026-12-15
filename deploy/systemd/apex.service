@@ -1,0 +1,15 @@
+[Unit]
+Description=Apex (conteneurs app, base et proxy) au demarrage de l'instance
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+RequiresMountsFor=/opt/apex/data
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/apex-deploy --boot
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

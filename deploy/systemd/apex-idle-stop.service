@@ -1,0 +1,6 @@
+[Unit]
+Description=Arret de l'instance Apex apres une periode d'inactivite
+
+[Service]
+Type=oneshot
+ExecStart=/opt/apex/deploy/apex-idle-stop.sh

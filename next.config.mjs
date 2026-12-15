@@ -1,39 +1,11 @@
-/** @type {import('next').NextConfig} */
+import { PHASE_PRODUCTION_BUILD } from "next/constants.js";
+import { assertSecrets } from "./lib/secret-check.mjs";
 
 // --- Verification des secrets au demarrage (audit I4) ---------------------------------------
-// Avec un NEXTAUTH_SECRET faible ou laisse a sa valeur d'exemple, n'importe qui pourrait
-// fabriquer un jeton de session valide et se faire passer pour un autre utilisateur. L'app
-// refuse donc de demarrer dans ce cas, plutot que de tourner silencieusement sans protection.
-// Ce fichier est lu par "npm run dev", "npm run build" et "npm run start".
-const MIN_SECRET_LENGTH = 32;
-
-function checkSecrets() {
-  const problems = [];
-  const nextAuthSecret = process.env.NEXTAUTH_SECRET ?? "";
-  if (!nextAuthSecret) {
-    problems.push("NEXTAUTH_SECRET est absent.");
-  } else if (/change-me/i.test(nextAuthSecret)) {
-    problems.push("NEXTAUTH_SECRET a encore sa valeur d'exemple.");
-  } else if (nextAuthSecret.length < MIN_SECRET_LENGTH) {
-    problems.push(`NEXTAUTH_SECRET est trop court (${MIN_SECRET_LENGTH} caracteres minimum).`);
-  }
-
-  // Facultatif (sert uniquement a l'integration Jira), mais robuste s'il est defini.
-  const jiraKey = process.env.JIRA_ENCRYPTION_KEY;
-  if (jiraKey && (/change-me/i.test(jiraKey) || jiraKey.length < MIN_SECRET_LENGTH)) {
-    problems.push(`JIRA_ENCRYPTION_KEY est trop faible (${MIN_SECRET_LENGTH} caracteres aleatoires minimum).`);
-  }
-
-  if (problems.length > 0) {
-    throw new Error(
-      "\n\n[Apex] Demarrage refuse, configuration de securite insuffisante :\n  - " +
-        problems.join("\n  - ") +
-        "\nCorrige le fichier .env (voir .env.example), puis relance.\n"
-    );
-  }
-}
-
-checkSecrets();
+// Voir lib/secret-check.mjs. Ce fichier est lu par "npm run dev", "npm run build" et
+// "npm run start". Le controle est saute pendant "next build" : l'image Docker se construit
+// sans secrets (ils ne sont fournis qu'au lancement du conteneur). Il reste fait au demarrage
+// du serveur, ici et dans instrumentation.ts (serveur standalone de l'image Docker).
 
 // En-tetes de securite HTTP (audit M4), envoyes sur toutes les reponses de l'application.
 //
@@ -77,6 +49,9 @@ const securityHeaders = [
 
 const nextConfig = {
   reactStrictMode: true,
+  // Sortie "standalone" : un serveur Node autonome (.next/standalone/server.js) avec le strict
+  // minimum de node_modules, utilise par l'image Docker de production (Dockerfile).
+  output: "standalone",
   // Ne revele plus "X-Powered-By: Next.js" (et donc la version du framework) aux visiteurs.
   poweredByHeader: false,
   // Desactive l'optimiseur d'images integre (route /_next/image, audit H3) : Next.js repond
@@ -88,4 +63,9 @@ const nextConfig = {
   },
 };
 
-export default nextConfig;
+// Next.js appelle cette fonction avec la phase en cours ("phase-production-build" pendant
+// "next build", "phase-development-server" pour "npm run dev", etc.).
+export default function config(phase) {
+  if (phase !== PHASE_PRODUCTION_BUILD) assertSecrets();
+  return nextConfig;
+}

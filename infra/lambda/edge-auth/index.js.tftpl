@@ -1,0 +1,337 @@
+'use strict';
+// Lambda@Edge (viewer-request) devant Apex : connexion SSO CRIT (Cognito dev-crit-atlas, annuaire
+// CritAD) obligatoire avant d'atteindre l'application. Meme flux que le catalogue
+// (atlas-catalog/infra/lambda/auth) : code OAuth + PKCE, jeton d'identite dans un cookie HttpOnly.
+//
+// Differences avec le catalogue :
+// - aucune dependance npm : la signature RS256 est verifiee avec le module crypto de Node, et
+//   les cles publiques du pool sont integrees au deploiement (rechargees a chaud si Cognito en
+//   ajoute une) ; pas d'etape de build, l'archive est identique d'une machine a l'autre ;
+// - les cookies SSO sont retires de la requete transmise a Apex (l'application n'en a pas
+//   besoin) ;
+// - sur /api/*, un jeton expire donne une 401 JSON au lieu d'une redirection, que les appels
+//   fetch de l'application ne pourraient pas suivre.
+//
+// Configuration integree par OpenTofu (infra/edge_auth.tf) : Lambda@Edge n'a pas de variables
+// d'environnement.
+const https = require('https');
+const crypto = require('crypto');
+
+const CFG = ${config_json};
+const JWKS = ${jwks_json};
+
+const ID_COOKIE = 'ApexSsoIdToken';
+const STATE_COOKIE = 'ApexSsoState';
+const PKCE_COOKIE = 'ApexSsoPkce';
+const SSO_COOKIES = new Set([ID_COOKIE, STATE_COOKIE, PKCE_COOKIE]);
+
+const ISSUER = 'https://cognito-idp.' + CFG.region + '.amazonaws.com/' + CFG.userPoolId;
+
+let keysByKid = buildKeys(JWKS);
+let lastJwksRefresh = 0;
+
+exports.handler = async (event) => {
+  const req = event.Records[0].cf.request;
+
+  if (req.uri === CFG.signoutPath) return signoutResponse();
+
+  // Tout appel au callback est traite ici, y compris un refus du SSO (?error=access_denied)
+  // ou un appel incomplet : jamais de nouvelle redirection vers la connexion, qui bouclerait.
+  if (req.uri === CFG.callbackPath) return handleCallback(req);
+
+  const idToken = readCookie(req, ID_COOKIE);
+  if (idToken && (await verifyIdToken(idToken))) {
+    stripSsoCookies(req);
+    return req;
+  }
+
+  if (req.uri.startsWith('/api/')) {
+    return {
+      status: '401',
+      statusDescription: 'Unauthorized',
+      headers: {
+        'content-type': [{ key: 'Content-Type', value: 'application/json; charset=utf-8' }],
+        'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
+      },
+      body: JSON.stringify({ error: 'Connexion SSO expiree : recharge la page.' }),
+    };
+  }
+
+  return loginRedirect(req);
+};
+
+// --- Verification du jeton d'identite --------------------------------------------------------
+
+function buildKeys(jwks) {
+  const map = new Map();
+  for (const jwk of (jwks && jwks.keys) || []) {
+    if (jwk.kty !== 'RSA' || !jwk.kid) continue;
+    try {
+      map.set(jwk.kid, crypto.createPublicKey({ key: jwk, format: 'jwk' }));
+    } catch (_e) {
+      // cle illisible : ignoree
+    }
+  }
+  return map;
+}
+
+async function keyFor(kid) {
+  if (keysByKid.has(kid)) return keysByKid.get(kid);
+  // Cle inconnue (Cognito a ajoute une cle depuis le deploiement) : on recharge les cles
+  // publiques du pool, au plus une fois par minute.
+  if (Date.now() - lastJwksRefresh > 60000) {
+    lastJwksRefresh = Date.now();
+    try {
+      const jwks = JSON.parse(await httpsGet(ISSUER + '/.well-known/jwks.json'));
+      keysByKid = buildKeys(jwks);
+    } catch (_e) {
+      // reseau indisponible : le jeton sera refuse, la personne repasse par la connexion
+    }
+  }
+  return keysByKid.get(kid) || null;
+}
+
+async function verifyIdToken(token) {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+
+    const key = await keyFor(header.kid);
+    if (!key) return false;
+
+    const signedOk = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(parts[0] + '.' + parts[1]),
+      key,
+      Buffer.from(parts[2], 'base64url')
+    );
+    if (!signedOk) return false;
+
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const now = Math.floor(Date.now() / 1000);
+    return (
+      claims.iss === ISSUER &&
+      claims.aud === CFG.clientId &&
+      claims.token_use === 'id' &&
+      typeof claims.exp === 'number' &&
+      claims.exp > now &&
+      fromAllowedProvider(claims)
+    );
+  } catch (_e) {
+    return false;
+  }
+}
+
+// Le jeton doit venir d'un fournisseur d'identite autorise (CritAD par defaut). Les comptes
+// federes portent la revendication "identities" ; un compte propre au pool n'en a pas et n'est
+// accepte que si "COGNITO" figure dans la liste. Double protection avec la configuration du
+// client Cognito (aucun flux d'authentification directe).
+function fromAllowedProvider(claims) {
+  const allowed = CFG.identityProviders;
+  let identities = claims.identities;
+  if (typeof identities === 'string') {
+    try {
+      identities = JSON.parse(identities);
+    } catch (_e) {
+      identities = null;
+    }
+  }
+  if (!Array.isArray(identities) || identities.length === 0) return allowed.includes('COGNITO');
+  return identities.some((i) => i && allowed.includes(i.providerName));
+}
+
+// --- Flux OAuth (code + PKCE) ------------------------------------------------------------------
+
+function loginRedirect(req) {
+  const returnTo = req.uri + (req.querystring ? '?' + req.querystring : '');
+  // L'etat transporte la page de retour et un nonce aleatoire (protection CSRF du callback).
+  const state = crypto.randomBytes(16).toString('base64url') + '.' + Buffer.from(returnTo).toString('base64url');
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: CFG.clientId,
+    redirect_uri: CFG.callbackUrl,
+    scope: 'openid email profile',
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+  });
+  // Un seul fournisseur (CritAD) : on y va directement, sans la page de choix Cognito.
+  if (CFG.identityProviders.length === 1) params.set('identity_provider', CFG.identityProviders[0]);
+
+  return redirect('https://' + CFG.cognitoDomain + '/oauth2/authorize?' + params, [
+    cookie(STATE_COOKIE, state, { maxAge: 600 }),
+    cookie(PKCE_COOKIE, verifier, { maxAge: 600 }),
+  ]);
+}
+
+async function handleCallback(req) {
+  const params = new URLSearchParams(req.querystring || '');
+  const error = params.get('error');
+  if (error) {
+    // Message fixe selon le code : le texte libre renvoye par le fournisseur n'est pas affiche.
+    const message =
+      error === 'access_denied'
+        ? "Connexion refusee par le SSO CRIT : ton compte n'a pas acces a Apex."
+        : 'La connexion SSO a echoue (' + error.replace(/[^a-z_]/gi, '').slice(0, 40) + '). Reessaie dans un instant.';
+    return plainResponse('403', 'Forbidden', message, [
+      cookie(STATE_COOKIE, '', { maxAge: 0 }),
+      cookie(PKCE_COOKIE, '', { maxAge: 0 }),
+    ]);
+  }
+  const code = params.get('code');
+  const state = params.get('state');
+  if (!code || !state) return plainResponse('400', 'Bad Request', 'Requete de connexion incomplete.');
+  if (state !== readCookie(req, STATE_COOKIE)) {
+    return plainResponse('400', 'Bad Request', 'Connexion expiree ou invalide : recharge la page.');
+  }
+  const verifier = readCookie(req, PKCE_COOKIE);
+  if (!verifier) return plainResponse('400', 'Bad Request', 'Connexion expiree : recharge la page.');
+
+  let tokens;
+  try {
+    tokens = await exchangeCode(code, verifier);
+  } catch (_e) {
+    return plainResponse('502', 'Bad Gateway', 'Echange avec le SSO impossible.');
+  }
+  if (!tokens.id_token || !(await verifyIdToken(tokens.id_token))) {
+    return plainResponse('502', 'Bad Gateway', 'Jeton SSO invalide.');
+  }
+
+  let returnTo = '/';
+  try {
+    const decoded = Buffer.from(state.split('.')[1] || '', 'base64url').toString('utf8');
+    // Chemin absolu du meme site uniquement : pas de //autre-site ni de /\autre-site.
+    if (/^\/(?![\/\\])/.test(decoded)) returnTo = decoded;
+  } catch (_e) {}
+
+  return redirect('https://' + CFG.siteDomain + returnTo, [
+    cookie(ID_COOKIE, tokens.id_token, { maxAge: CFG.idTokenTtlSeconds }),
+    cookie(STATE_COOKIE, '', { maxAge: 0 }),
+    cookie(PKCE_COOKIE, '', { maxAge: 0 }),
+  ]);
+}
+
+function exchangeCode(code, codeVerifier) {
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: CFG.clientId,
+    code,
+    redirect_uri: CFG.callbackUrl,
+    code_verifier: codeVerifier,
+  }).toString();
+
+  return new Promise((resolve, reject) => {
+    const r = https.request(
+      {
+        hostname: CFG.cognitoDomain,
+        path: '/oauth2/token',
+        method: 'POST',
+        timeout: 3000,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        let buf = '';
+        res.on('data', (c) => (buf += c));
+        res.on('end', () => {
+          if (res.statusCode !== 200) return reject(new Error('token ' + res.statusCode));
+          try {
+            resolve(JSON.parse(buf));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+    r.on('timeout', () => r.destroy(new Error('timeout')));
+    r.on('error', reject);
+    r.write(body);
+    r.end();
+  });
+}
+
+function httpsGet(url) {
+  return new Promise((resolve, reject) => {
+    const r = https.get(url, { timeout: 2000 }, (res) => {
+      let buf = '';
+      res.on('data', (c) => (buf += c));
+      res.on('end', () => (res.statusCode === 200 ? resolve(buf) : reject(new Error(String(res.statusCode)))));
+    });
+    r.on('timeout', () => r.destroy(new Error('timeout')));
+    r.on('error', reject);
+  });
+}
+
+function signoutResponse() {
+  const params = new URLSearchParams({ client_id: CFG.clientId, logout_uri: 'https://' + CFG.siteDomain + '/' });
+  return redirect('https://' + CFG.cognitoDomain + '/logout?' + params, [cookie(ID_COOKIE, '', { maxAge: 0 })]);
+}
+
+// --- Utilitaires -------------------------------------------------------------------------------
+
+function readCookie(req, name) {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  for (const h of header) {
+    for (const part of h.value.split(/;\s*/)) {
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      if (part.slice(0, eq) === name) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1));
+        } catch (_e) {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function stripSsoCookies(req) {
+  const header = req.headers.cookie;
+  if (!header) return;
+  const kept = [];
+  for (const h of header) {
+    for (const part of h.value.split(/;\s*/)) {
+      const name = part.slice(0, Math.max(part.indexOf('='), 0));
+      if (part && !SSO_COOKIES.has(name)) kept.push(part);
+    }
+  }
+  if (kept.length) req.headers.cookie = [{ key: 'Cookie', value: kept.join('; ') }];
+  else delete req.headers.cookie;
+}
+
+function cookie(name, value, opts) {
+  const parts = [name + '=' + value, 'Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax'];
+  if (opts.maxAge !== undefined) parts.push('Max-Age=' + opts.maxAge);
+  return { key: 'Set-Cookie', value: parts.join('; ') };
+}
+
+function redirect(location, cookies) {
+  return {
+    status: '302',
+    statusDescription: 'Found',
+    headers: {
+      location: [{ key: 'Location', value: location }],
+      'set-cookie': cookies,
+      'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
+    },
+  };
+}
+
+function plainResponse(status, description, message, cookies) {
+  const headers = {
+    'content-type': [{ key: 'Content-Type', value: 'text/plain; charset=utf-8' }],
+    'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
+  };
+  if (cookies && cookies.length) headers['set-cookie'] = cookies;
+  return { status, statusDescription: description, headers, body: message };
+}
